@@ -54,3 +54,19 @@ func TestMessagesToRawRoundTripToolCallID(t *testing.T) {
 		t.Fatalf("tool_call_id lost in messagesToRaw: %v", tool)
 	}
 }
+
+func TestMessageToMapKeepsAssistantOnlyFieldsOnAssistant(t *testing.T) {
+	tc := []models.ToolCall{{ID: "c", Type: "function", Function: models.ToolCallFunction{Name: "x", Arguments: "{}"}}}
+	for _, role := range []string{"user", "system", "tool"} {
+		got := messageToMap(models.Message{Role: role, Content: "c", ReasoningContent: "r", ToolCalls: tc, Prefix: "p"})
+		for _, key := range []string{"reasoning_content", "tool_calls", "prefix"} {
+			if _, ok := got[key]; ok {
+				t.Fatalf("role %s must not carry %q: %v", role, key, got)
+			}
+		}
+	}
+	got := messageToMap(models.Message{Role: "assistant", Content: "c", ReasoningContent: "r", ToolCalls: tc})
+	if got["reasoning_content"] != "r" || got["tool_calls"] == nil {
+		t.Fatalf("assistant lost its fields: %v", got)
+	}
+}

@@ -10,6 +10,15 @@
 *.test
 *.out
 
+# Secrets and local tooling (never send to the build context)
+.env
+.env.*
+ngrok-config/
+cursor-credentials-setup/
+.cursor/
+.claude/
+.graymatter/
+
 # Environments
 .venv/
 env/

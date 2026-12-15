@@ -1,11 +1,5 @@
 package models
 
-import (
-	"time"
-
-	"github.com/uptrace/bun"
-)
-
 // ChatCompletionRequest represents an incoming chat completion request.
 type ChatCompletionRequest struct {
 	Model            string          `json:"model"`
@@ -242,23 +236,6 @@ type RecoveryStep struct {
 	ContextUserIndex      int    `json:"context_user_index,omitempty"`
 	DroppedMessages       int    `json:"dropped_messages,omitempty"`
 	Notice                string `json:"notice,omitempty"`
-}
-
-// ReasoningCacheEntry is the SQLite storage model for reasoning content.
-// ReasoningCacheEntry is one cached reasoning block.
-//
-// The table name is pinned: bun would otherwise pluralize the struct name to
-// "reasoning_cache_entries", while the raw SQL in this package (row-cap
-// pruning) and every database written by the Python version use
-// "reasoning_cache". A mismatch is not cosmetic — it broke startup on a fresh
-// database and made row-cap pruning a no-op.
-type ReasoningCacheEntry struct {
-	bun.BaseModel `bun:"table:reasoning_cache"`
-
-	Key         string    `bun:",pk"`
-	Reasoning   string    `bun:",notnull"`
-	MessageJSON string    `bun:",notnull"`
-	CreatedAt   time.Time `bun:",notnull"`
 }
 
 // ReasoningEffortLevels are the effort levels selectable via a model name

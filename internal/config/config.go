@@ -41,6 +41,9 @@ const (
 	// self-summarization. max_prompt_tokens is a coarse secondary guard.
 	defaultMaxMessages     = 200
 	defaultMaxPromptTokens = 0
+	// Retries on upstream 429/5xx or connection errors, before any byte
+	// reaches the client.
+	defaultUpstreamMaxRetries = 2
 )
 
 // Config holds all configuration for the proxy.
@@ -66,6 +69,7 @@ type Config struct {
 	MaxConcurrentRequests       int     `mapstructure:"max_concurrent_requests"`
 	MaxMessages                 int     `mapstructure:"max_messages"`
 	MaxPromptTokens             int     `mapstructure:"max_prompt_tokens"`
+	UpstreamMaxRetries          int     `mapstructure:"upstream_max_retries"`
 	OTelEndpoint                string  `mapstructure:"otel_endpoint"`
 	OTelServiceName             string  `mapstructure:"otel_service_name"`
 	ClearReasoningCache         bool    `mapstructure:"-"`
@@ -120,6 +124,7 @@ func NewDefaultConfig() *Config {
 		MaxConcurrentRequests:       defaultMaxConcurrentRequests,
 		MaxMessages:                 defaultMaxMessages,
 		MaxPromptTokens:             defaultMaxPromptTokens,
+		UpstreamMaxRetries:          defaultUpstreamMaxRetries,
 	}
 }
 
@@ -162,6 +167,11 @@ max_concurrent_requests: %d
 # max_prompt_tokens is a coarse secondary guard on estimated prompt size.
 max_messages: %d
 max_prompt_tokens: %d
+
+# Retries on DeepSeek 429/5xx or connection errors, before any byte reaches
+# Cursor. request_timeout bounds the wait for response headers and the
+# silence between stream chunks, not the total response time.
+upstream_max_retries: %d
 `,
 		defaultUpstreamBaseURL,
 		defaultUpstreamModel,
@@ -184,6 +194,7 @@ max_prompt_tokens: %d
 		defaultMaxMessages,
 		defaultMaxMessages,
 		defaultMaxPromptTokens,
+		defaultUpstreamMaxRetries,
 	)
 }
 
@@ -246,7 +257,7 @@ solving compatibility issues with DeepSeek's thinking-mode tool-call API.`,
 	rootCmd.Flags().String("model", defaultUpstreamModel, "Fallback DeepSeek model")
 	rootCmd.Flags().String("thinking", defaultThinking, "Thinking mode: enabled or disabled")
 	rootCmd.Flags().String("reasoning-effort", defaultReasoningEffort, "Reasoning effort: low, high, max")
-	rootCmd.Flags().Float64("request-timeout", defaultRequestTimeout, "Upstream request timeout in seconds")
+	rootCmd.Flags().Float64("request-timeout", defaultRequestTimeout, "Upstream timeout in seconds: wait for response headers and max silence between stream chunks")
 	rootCmd.Flags().Int64("max-request-body-bytes", defaultMaxRequestBodyBytes, "Maximum accepted request body size")
 	rootCmd.Flags().String("missing-reasoning-strategy", defaultMissingReasoningStrategy, "Strategy: recover or reject")
 	rootCmd.Flags().Int("reasoning-cache-max-age-seconds", defaultReasoningCacheMaxAge, "Maximum cache row age in seconds")
@@ -261,6 +272,8 @@ solving compatibility issues with DeepSeek's thinking-mode tool-call API.`,
 	rootCmd.Flags().String("ngrok-url", "", "Reserved ngrok endpoint / custom domain")
 	rootCmd.Flags().String("otel-endpoint", "", "OpenTelemetry OTLP gRPC endpoint (e.g. host.docker.internal:4317)")
 	rootCmd.Flags().String("otel-service-name", defaultOTelServiceName, "OpenTelemetry service name")
+	rootCmd.Flags().Int("max-concurrent-requests", defaultMaxConcurrentRequests, "Maximum concurrent requests (extra requests get 429)")
+	rootCmd.Flags().Int("upstream-max-retries", defaultUpstreamMaxRetries, "Retries on upstream 429/5xx or connection errors before responding")
 	rootCmd.Flags().Bool("clear-reasoning-cache", false, "Clear the reasoning cache and exit")
 
 	// Bind pflags to viper
@@ -334,6 +347,7 @@ func LoadConfig(rootCmd *cobra.Command, cfg *Config) error {
 	cfg.MaxConcurrentRequests = getIntKey("max-concurrent-requests")
 	cfg.MaxMessages = getIntKey("max-messages")
 	cfg.MaxPromptTokens = getIntKey("max-prompt-tokens")
+	cfg.UpstreamMaxRetries = getIntKey("upstream-max-retries")
 
 	// OTel flags are bound to Viper like the rest; their empty flag defaults
 	// let a config-file or env value take effect when no flag is given.
@@ -537,6 +551,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxMessages < 0 {
 		return fmt.Errorf("max_messages must be >= 0, got %d", c.MaxMessages)
+	}
+	if c.UpstreamMaxRetries < 0 {
+		return fmt.Errorf("upstream_max_retries must be >= 0, got %d", c.UpstreamMaxRetries)
 	}
 	if c.MaxPromptTokens < 0 {
 		return fmt.Errorf("max_prompt_tokens must be >= 0, got %d", c.MaxPromptTokens)

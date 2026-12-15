@@ -1,4 +1,4 @@
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /build
 
@@ -10,7 +10,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /build/deepseek-cursor-proxy ./cmd/deepseek-cursor-proxy
 
-FROM alpine:3.23 AS runtime
+FROM alpine:3.24.4 AS runtime
 
 # Install ngrok + ca-certificates for HTTPS
 RUN set -eux; \
@@ -36,6 +36,10 @@ VOLUME /data
 # Copy entrypoint script
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# Liveness only: /healthz answers without touching the upstream.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD wget -qO- "http://127.0.0.1:${DEEPSEEK_PORT:-9000}/healthz" >/dev/null || exit 1
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["deepseek-cursor-proxy"]

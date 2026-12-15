@@ -1114,9 +1114,9 @@ func normalizeMessage(
 					if cached, err := rs.LookupForMessage(ctx, msgMap, scope, cacheNamespace, priorMessages); err == nil && cached != "" {
 						normalized.ReasoningContent = cached
 						patched = true
-						// Backfill portable (namespace-scoped) keys so this cache hit
-						// is also available in other conversations with the same context.
-						rs.BackfillPortableAliases(ctx, msgMap, cached, cacheNamespace, priorMessages)
+						// No portable-alias backfill: responses are already recorded
+						// under both scoped and portable keys, and backfilling on every
+						// hit rewrote every assistant message on every request.
 					}
 				}
 
@@ -1166,12 +1166,18 @@ func messageToMap(msg models.Message) map[string]any {
 	if msg.Name != "" {
 		m["name"] = msg.Name
 	}
-	// tool_call_id is required by DeepSeek for role=tool. Dropping it here
-	// used to be invisible while the currentRaw-without-... bug collapsed
-	// history to a single message; once that was fixed, upstream started
-	// rejecting with "messages[N]: missing field tool_call_id".
-	if msg.ToolCallID != "" {
-		m["tool_call_id"] = msg.ToolCallID
+	// tool_call_id is required by DeepSeek for role=tool ("messages[N]:
+	// missing field tool_call_id").
+	if msg.Role == "tool" {
+		if msg.ToolCallID != "" {
+			m["tool_call_id"] = msg.ToolCallID
+		}
+		return m
+	}
+	// reasoning_content, tool_calls and prefix belong to assistant messages
+	// only; a stray reasoning_content on a user message is not forwarded.
+	if msg.Role != "assistant" {
+		return m
 	}
 	if msg.Prefix != "" {
 		m["prefix"] = msg.Prefix

@@ -43,8 +43,23 @@ func (sc *StreamingChoice) ToMessage() map[string]any {
 		msg["reasoning_content"] = sc.ReasoningContent
 	}
 	if len(sc.ToolCalls) > 0 {
-		tcs := make([]map[string]any, len(sc.ToolCalls))
-		copy(tcs, sc.ToolCalls)
+		// []any (not []map[string]any) so the message has the same shape as a
+		// JSON-decoded one; deep copies so later deltas don't mutate stored data.
+		tcs := make([]any, 0, len(sc.ToolCalls))
+		for _, tc := range sc.ToolCalls {
+			cp := make(map[string]any, len(tc))
+			for k, v := range tc {
+				cp[k] = v
+			}
+			if fn, ok := tc["function"].(map[string]any); ok {
+				fnCopy := make(map[string]any, len(fn))
+				for k, v := range fn {
+					fnCopy[k] = v
+				}
+				cp["function"] = fnCopy
+			}
+			tcs = append(tcs, cp)
+		}
 		msg["tool_calls"] = tcs
 	}
 	return msg

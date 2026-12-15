@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/cenkalti/backoff/v5"
 	echo_otel "github.com/labstack/echo-opentelemetry"
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
@@ -60,6 +63,9 @@ type ProxyServer struct {
 	ngrokTunnel    *tunnel.NgrokTunnel
 	httpClient     *http.Client
 	circuitBreaker circuitBreaker
+
+	// retryBaseDelay is the first backoff step between upstream retries.
+	retryBaseDelay time.Duration
 }
 
 // NewProxyServer creates a new proxy server.
@@ -71,7 +77,8 @@ func NewProxyServer(
 	s := &ProxyServer{
 		cfg:            cfg,
 		reasoningStore: rs,
-		httpClient:     &http.Client{Timeout: time.Duration(cfg.RequestTimeout) * time.Second},
+		httpClient:     newUpstreamClient(requestTimeout(cfg)),
+		retryBaseDelay: time.Second,
 	}
 
 	e := echo.New()
@@ -229,7 +236,11 @@ func (s *ProxyServer) handleChatCompletions(c *echo.Context) (err error) {
 		return writeError(c, err)
 	}
 
-	upReq, upstreamBody, isStream, err := s.buildUpstreamRequest(ctx, c.Request(), prepared, token)
+	// upCtx is cancelled by the idle watchdog when the upstream goes silent.
+	upCtx, cancelUpstream := context.WithCancel(ctx)
+	defer cancelUpstream()
+
+	upReq, upstreamBody, isStream, err := s.buildUpstreamRequest(upCtx, c.Request(), prepared, token)
 	if err != nil {
 		return writeError(c, err)
 	}
@@ -239,7 +250,7 @@ func (s *ProxyServer) handleChatCompletions(c *echo.Context) (err error) {
 		attribute.Int("body_size", len(upstreamBody)),
 	))
 
-	upResp, err := s.doUpstream(ctx, upReq, prepared.UpstreamModel, prepared.UpstreamEffort)
+	upResp, err := s.doUpstream(ctx, upReq, upstreamBody, prepared.UpstreamModel, prepared.UpstreamEffort)
 	if err != nil {
 		return writeError(c, err)
 	}
@@ -249,6 +260,7 @@ func (s *ProxyServer) handleChatCompletions(c *echo.Context) (err error) {
 			Message: "Upstream returned nil response",
 		})
 	}
+	upResp.Body = newIdleTimeoutBody(upResp.Body, requestTimeout(s.cfg), cancelUpstream)
 	defer upResp.Body.Close()
 
 	if upResp.StatusCode >= 400 {
@@ -478,6 +490,7 @@ func (s *ProxyServer) buildUpstreamRequest(
 func (s *ProxyServer) doUpstream(
 	ctx context.Context,
 	upReq *http.Request,
+	body []byte,
 	upstreamModel string,
 	upstreamEffort string,
 ) (*http.Response, error) {
@@ -490,7 +503,7 @@ func (s *ProxyServer) doUpstream(
 		attribute.String("upstream.reasoning_effort", upstreamEffort),
 	)
 
-	upResp, err := s.upstreamRoundTrip(ctx, upReq)
+	upResp, err := s.upstreamRoundTrip(ctx, upReq, body)
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, &httpError{
@@ -502,11 +515,17 @@ func (s *ProxyServer) doUpstream(
 	return upResp, nil
 }
 
-// upstreamRoundTrip executes the upstream HTTP request with retries (via exponential backoff)
-// and circuit breaker. Only 5xx responses trigger retries; transport errors also retry.
+// upstreamRoundTrip sends the request upstream, retrying transient failures
+// (429, 5xx, connection errors) with backoff. Retries happen before anything
+// is written to the client, so Cursor only sees the final outcome. After the
+// last attempt the upstream response (or error) is returned as is.
+//
+// The body is replayed from memory on every attempt: an *http.Request body
+// is consumed by the first Do, so reusing the request sent an empty body.
 func (s *ProxyServer) upstreamRoundTrip(
 	ctx context.Context,
 	upReq *http.Request,
+	body []byte,
 ) (*http.Response, error) {
 	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "upstreamRoundTrip")
 	defer span.End()
@@ -515,46 +534,108 @@ func (s *ProxyServer) upstreamRoundTrip(
 		return nil, fmt.Errorf("http client is nil")
 	}
 
-	// Circuit breaker: fast-fail if open
+	// Circuit breaker: fast-fail while the upstream is known to be down.
 	if err := s.circuitBreaker.allow(); err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
 
-	b := backoff.NewExponentialBackOff()
-	b.InitialInterval = 500 * time.Millisecond
-	b.MaxInterval = 5 * time.Second
+	maxRetries := s.cfg.UpstreamMaxRetries
+	for attempt := 0; ; attempt++ {
+		req := upReq.Clone(upReq.Context())
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		req.ContentLength = int64(len(body))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(body)), nil
+		}
 
-	result, err := backoff.Retry(
-		ctx,
-		func() (*http.Response, error) {
-			upResp, err := s.httpClient.Do(upReq)
-			if err != nil {
-				// Transport error (timeout, DNS, connection reset) — retriable
-				span.AddEvent("upstream.retry",
-					otel_trace.WithAttributes(attribute.String("reason", err.Error())))
-				return nil, err
+		resp, err := s.httpClient.Do(req)
+		reason, retryAfter := retryReason(upReq.Context(), resp, err)
+		if reason == "" || attempt >= maxRetries {
+			span.SetAttributes(attribute.Int("upstream.attempts", attempt+1))
+			switch {
+			case reason != "":
+				// Retries exhausted on a transient failure.
+				s.circuitBreaker.failure()
+			case err == nil:
+				s.circuitBreaker.success()
 			}
-			if upResp.StatusCode >= 500 {
-				// 5xx — retriable; drain body before retrying
-				io.Copy(io.Discard, upResp.Body)
-				upResp.Body.Close()
-				span.AddEvent("upstream.retry",
-					otel_trace.WithAttributes(attribute.Int("status", upResp.StatusCode)))
-				return nil, fmt.Errorf("upstream %d", upResp.StatusCode)
-			}
-			// 4xx or success — non-retriable
-			return upResp, nil
-		},
-		backoff.WithBackOff(b),
-	)
+			return resp, err
+		}
+		if resp != nil {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+		}
 
-	if err != nil {
-		s.circuitBreaker.failure()
-		return nil, err
+		delay := retryDelay(s.retryBaseDelay, attempt, retryAfter)
+		log.Printf("upstream %s; retry %d/%d in %s", reason, attempt+1, maxRetries, delay.Round(time.Millisecond))
+		span.AddEvent("upstream.retry", otel_trace.WithAttributes(
+			attribute.Int("attempt", attempt+1),
+			attribute.String("reason", reason),
+			attribute.Int64("delay_ms", delay.Milliseconds()),
+		))
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-upReq.Context().Done():
+			timer.Stop()
+			return nil, upReq.Context().Err()
+		}
 	}
-	s.circuitBreaker.success()
-	return result, nil
+}
+
+// retryReason reports why an upstream attempt should be retried, or "" when
+// it should not. retryAfter is the server-requested delay, if any.
+func retryReason(ctx context.Context, resp *http.Response, err error) (string, time.Duration) {
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", 0 // client went away; nothing to retry for
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return "", 0 // already waited request_timeout; retrying doubles it
+		}
+		return fmt.Sprintf("connection error (%v)", err), 0
+	}
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return fmt.Sprintf("status %d", resp.StatusCode), parseRetryAfter(resp.Header.Get("Retry-After"))
+	}
+	return "", 0
+}
+
+const maxRetryDelay = 20 * time.Second
+
+// retryDelay is exponential backoff with jitter (base, 2*base, 4*base, ...),
+// overridden by Retry-After; both capped at maxRetryDelay.
+func retryDelay(base time.Duration, attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		return min(retryAfter, maxRetryDelay)
+	}
+	d := base << attempt
+	d += time.Duration(rand.Int64N(int64(d)/4 + 1)) // up to +25% jitter
+	return min(d, maxRetryDelay)
+}
+
+func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // handleUpstreamError reads and forwards an error response from the upstream.
@@ -743,8 +824,7 @@ func (s *ProxyServer) proxyStreamingResponse(
 	finalized := false
 
 	if s.reasoningStore != nil {
-		s.reasoningStore.BeginBatch()
-		defer s.cleanupStreamingBatch(ctx, accumulator, contexts, prepared.CacheNamespace, &finalized)
+		defer s.storeUnfinishedStreamReasoning(ctx, accumulator, contexts, prepared.CacheNamespace, &finalized)
 	}
 
 	if upResp.Body == nil {
@@ -824,41 +904,29 @@ func (s *ProxyServer) readUpstreamStream(
 	return &proxyResponseResult{sent: true, usage: usage}
 }
 
-// cleanupStreamingBatch finalizes the streaming batch: stores pending reasoning
-// contexts (if the stream was not cleanly finalized) and ends the batch.
-func (s *ProxyServer) cleanupStreamingBatch(
+// storeUnfinishedStreamReasoning stores whatever reasoning was received when
+// the stream ended without [DONE] (user pressed Stop, upstream read failure).
+// It runs with a non-cancellable context: on Stop the request context is
+// already cancelled, and writing with it would silently drop the reasoning.
+func (s *ProxyServer) storeUnfinishedStreamReasoning(
 	ctx context.Context,
 	accumulator *streaming.StreamAccumulator,
 	contexts []models.ResponseContext,
 	cacheNamespace string,
 	finalized *bool,
 ) {
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "cleanupStreamingBatch")
+	if *finalized || s.reasoningStore == nil {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "storeUnfinishedStreamReasoning")
 	defer span.End()
 
-	var tStoreReasoning time.Duration
-	var tEndBatch time.Duration
-
-	if !*finalized && s.reasoningStore != nil {
-		beforeStore := time.Now()
-		for _, rc := range contexts {
-			accumulator.StoreReasoning(ctx, s.reasoningStore, rc.Scope, cacheNamespace, rc.Messages...)
-		}
-		tStoreReasoning = time.Since(beforeStore)
+	stored := 0
+	for _, rc := range contexts {
+		stored += accumulator.StoreReasoning(ctx, s.reasoningStore, rc.Scope, cacheNamespace, rc.Messages...)
 	}
-
-	if s.reasoningStore != nil {
-		beforeEndBatch := time.Now()
-		if _, err := s.reasoningStore.EndBatch(ctx); err != nil {
-			log.Printf("error ending streaming batch: %v", err)
-		}
-		tEndBatch = time.Since(beforeEndBatch)
-	}
-
-	span.SetAttributes(
-		attribute.Int64("cleanup.store_ms", tStoreReasoning.Milliseconds()),
-		attribute.Int64("cleanup.end_batch_ms", tEndBatch.Milliseconds()),
-	)
+	span.SetAttributes(attribute.Int("stored_keys", stored))
 }
 
 func (s *ProxyServer) rewriteSSELine(
@@ -1012,4 +1080,54 @@ func responseHeaders(resp *http.Response) map[string]string {
 	}
 	return result
 
+}
+
+// requestTimeout returns the configured upstream timeout. It bounds the wait
+// for response headers and the maximum silence between body reads, never the
+// total duration: long reasoning streams must not be cut off midway.
+func requestTimeout(cfg *config.Config) time.Duration {
+	return time.Duration(cfg.RequestTimeout * float64(time.Second))
+}
+
+func newUpstreamClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = timeout
+	return &http.Client{Transport: transport}
+}
+
+// idleTimeoutBody cancels the upstream request when no bytes arrive for the
+// given duration.
+type idleTimeoutBody struct {
+	io.ReadCloser
+	timeout  time.Duration
+	timer    *time.Timer
+	timedOut atomic.Bool
+}
+
+func newIdleTimeoutBody(body io.ReadCloser, timeout time.Duration, cancel context.CancelFunc) io.ReadCloser {
+	if body == nil || timeout <= 0 {
+		return body
+	}
+	b := &idleTimeoutBody{ReadCloser: body, timeout: timeout}
+	b.timer = time.AfterFunc(timeout, func() {
+		b.timedOut.Store(true)
+		cancel()
+	})
+	return b
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.timer.Reset(b.timeout)
+	}
+	if err != nil && err != io.EOF && b.timedOut.Load() {
+		err = fmt.Errorf("upstream sent no data for %s: %w", b.timeout, err)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.timer.Stop()
+	return b.ReadCloser.Close()
 }

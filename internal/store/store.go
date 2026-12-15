@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,72 +19,45 @@ import (
 	"github.com/uptrace/bun/dialect/sqlitedialect"
 	"github.com/uptrace/bun/driver/sqliteshim"
 	"github.com/uptrace/bun/extra/bunotel"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/mrksmt/deepseek-cursor-proxy/internal/models"
 	"github.com/mrksmt/deepseek-cursor-proxy/internal/otel_ctx"
 )
 
-// tableExists reports whether a table is present in the SQLite database.
-func tableExists(ctx context.Context, db *bun.DB, name string) (bool, error) {
-	var count int
-	if err := db.NewRaw(
-		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", name,
-	).Scan(ctx, &count); err != nil {
-		return false, fmt.Errorf("cannot inspect sqlite schema for %s: %w", name, err)
-	}
-	return count > 0, nil
+// Schema: every reasoning text is stored once, addressed by its SHA-256;
+// lookup keys (scoped / portable, see the key derivation helpers below) point
+// at it. One assistant message typically has 10-20 keys, so this avoids
+// storing the same reasoning (and its message JSON) 10-20 times.
+var schemaStatements = []string{
+	`CREATE TABLE IF NOT EXISTS reasoning_texts (
+		hash      TEXT PRIMARY KEY,
+		reasoning TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS reasoning_keys (
+		key        TEXT PRIMARY KEY,
+		hash       TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	) WITHOUT ROWID`,
+	`CREATE INDEX IF NOT EXISTS idx_reasoning_keys_created_at ON reasoning_keys(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_reasoning_keys_hash ON reasoning_keys(hash)`,
 }
 
-// migrateLegacyCacheTable adopts a "reasoning_cache_entries" table left behind
-// by builds that let bun pluralize the struct name.
-//
-// Those builds wrote every row there while the index and row-cap pruning still
-// referenced "reasoning_cache", so upgrading must not simply start using the
-// correct name: the live cache would look empty. Renaming is a metadata-only
-// operation, so adopting gigabytes of cached reasoning is instant — copying
-// would block startup for minutes.
-//
-// An existing "reasoning_cache" table is archived rather than overwritten: on
-// databases created by the Python version it holds rows in a different format
-// (unix timestamps) that the age filter cannot read anyway, and keeping it
-// makes the migration lossless.
-func migrateLegacyCacheTable(ctx context.Context, db *bun.DB) error {
-	hasLegacy, err := tableExists(ctx, db, "reasoning_cache_entries")
-	if err != nil {
-		return err
-	}
-	if !hasLegacy {
-		return nil
-	}
+// legacyTables are the pre-normalization single-table layouts, oldest first:
+// "reasoning_cache" (Python version and pinned-name Go builds) and
+// "reasoning_cache_entries" (Go builds that let bun pluralize the name).
+// Their keys are derived exactly like the current ones, so rows are carried
+// over instead of dropped: dropping them would make every open Cursor thread
+// hit missing reasoning_content at once.
+var legacyTables = []string{"reasoning_cache", "reasoning_cache_entries"}
 
-	hasCurrent, err := tableExists(ctx, db, "reasoning_cache")
-	if err != nil {
-		return err
-	}
-	if hasCurrent {
-		archive := "reasoning_cache_legacy_" + time.Now().UTC().Format("20060102T150405")
-		if _, err := db.ExecContext(ctx, "ALTER TABLE reasoning_cache RENAME TO "+archive); err != nil {
-			return fmt.Errorf("cannot archive legacy reasoning_cache table: %w", err)
-		}
-		log.Printf("cache: archived old reasoning_cache as %s (drop it and VACUUM to reclaim disk)", archive)
-	}
-
-	if _, err := db.ExecContext(ctx,
-		"ALTER TABLE reasoning_cache_entries RENAME TO reasoning_cache",
-	); err != nil {
-		return fmt.Errorf("cannot adopt reasoning_cache_entries table: %w", err)
-	}
-
-	// The index follows the archived table through the rename and would
-	// otherwise block creating one on the adopted table.
-	if _, err := db.ExecContext(ctx, "DROP INDEX IF EXISTS idx_reasoning_cache_created_at"); err != nil {
-		return fmt.Errorf("cannot drop stale reasoning cache index: %w", err)
-	}
-	log.Printf("cache: adopted reasoning_cache_entries as reasoning_cache")
-	return nil
-}
+const legacyMigrationPageSize = 2000
 
 // ReasoningStore provides a SQLite-backed cache for reasoning_content.
+//
+// There is no write batching: each response is stored in one transaction
+// covering all of its keys, which is what batching was for, without the
+// shared buffer that let concurrent streams wipe each other's reasoning.
 type ReasoningStore struct {
 	db            *bun.DB
 	maxAge        time.Duration
@@ -93,20 +65,11 @@ type ReasoningStore struct {
 	putCount      atomic.Int64
 	pruneInterval int64
 
-	mu       sync.Mutex
-	closed   bool
-	batchBuf []batchItem
-	batching bool
+	mu     sync.Mutex
+	closed bool
 }
 
-type batchItem struct {
-	key         string
-	reasoning   string
-	messageJSON string
-	createdAt   time.Time
-}
-
-// NewReasoningStore creates a new ReasoningStore backed by SQLite via bunDB.
+// NewReasoningStore opens (creating or migrating as needed) the SQLite cache.
 func NewReasoningStore(
 	ctx context.Context,
 	dbPath string,
@@ -114,7 +77,6 @@ func NewReasoningStore(
 	maxRows int,
 ) (*ReasoningStore, error) {
 
-	// Ensure parent directory exists
 	if dbPath != ":memory:" {
 		dir := filepath.Dir(dbPath)
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -126,8 +88,8 @@ func NewReasoningStore(
 	if err != nil {
 		return nil, fmt.Errorf("cannot open SQLite database: %w", err)
 	}
-
-	// Configure connection
+	// A single connection serializes access (SQLite allows one writer anyway)
+	// and keeps ":memory:" databases alive for the store's lifetime.
 	sqliteDB.SetMaxOpenConns(1)
 	sqliteDB.SetMaxIdleConns(1)
 	sqliteDB.SetConnMaxLifetime(0)
@@ -137,190 +99,195 @@ func NewReasoningStore(
 		bunotel.WithDBName("reasoning_cache"),
 	))
 
-	// Enable WAL mode for concurrent reads
-	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
-		return nil, fmt.Errorf("cannot enable WAL mode: %w", err)
-	}
-	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
-		return nil, fmt.Errorf("cannot set busy timeout: %w", err)
-	}
-
-	// Adopt a table left behind by the old pluralized name before anything
-	// else touches the schema (see migrateLegacyCacheTable).
-	if err := migrateLegacyCacheTable(ctx, db); err != nil {
-		return nil, err
-	}
-
-	// Create table
-	if _, err := db.NewCreateTable().
-		Model((*models.ReasoningCacheEntry)(nil)).
-		IfNotExists().
-		Exec(ctx); err != nil {
-		return nil, fmt.Errorf("cannot create reasoning_cache table: %w", err)
-	}
-
-	// Create index. Index names are global in SQLite, so a stale index of the
-	// same name on an archived legacy table would shadow this one.
-	if _, err := db.ExecContext(ctx,
-		"CREATE INDEX IF NOT EXISTS idx_reasoning_cache_created_at ON reasoning_cache(created_at)",
-	); err != nil {
-		return nil, fmt.Errorf("cannot create index: %w", err)
-	}
-
 	store := &ReasoningStore{
 		db:            db,
 		maxAge:        time.Duration(maxAgeSeconds) * time.Second,
 		maxRows:       maxRows,
 		pruneInterval: 100,
 	}
-
-	// Initial pruning
-	if err := store.Prune(ctx); err != nil {
-		// Non-fatal
-		_ = err
+	if err := store.migrate(ctx); err != nil {
+		db.Close()
+		return nil, err
 	}
-
+	if dbPath != ":memory:" {
+		_ = os.Chmod(dbPath, 0600)
+	}
+	_ = store.Prune(ctx)
 	return store, nil
 }
 
-// Close closes the database connection.
+func (s *ReasoningStore) migrate(ctx context.Context) error {
+	for _, pragma := range []string{
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA synchronous=NORMAL",
+	} {
+		if _, err := s.db.ExecContext(ctx, pragma); err != nil {
+			return fmt.Errorf("cannot apply %q: %w", pragma, err)
+		}
+	}
+
+	for _, stmt := range schemaStatements {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("cannot create schema: %w", err)
+		}
+	}
+
+	migrated := false
+	for _, table := range legacyTables {
+		exists, err := tableExists(ctx, s.db, table)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		n, err := s.migrateLegacyTable(ctx, table)
+		if err != nil {
+			return fmt.Errorf("cannot migrate legacy table %s: %w", table, err)
+		}
+		log.Printf("cache: migrated %d key(s) from legacy table %s", n, table)
+		migrated = true
+	}
+	if migrated {
+		// The legacy index is named globally and would otherwise linger.
+		if _, err := s.db.ExecContext(ctx, "DROP INDEX IF EXISTS idx_reasoning_cache_created_at"); err != nil {
+			return fmt.Errorf("cannot drop legacy index: %w", err)
+		}
+	}
+
+	// auto_vacuum only takes effect on an existing file after VACUUM, which
+	// also returns the space the legacy table occupied.
+	var autoVacuum int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil {
+		return fmt.Errorf("cannot read auto_vacuum: %w", err)
+	}
+	const incremental = 2
+	if migrated || autoVacuum != incremental {
+		if _, err := s.db.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+			return fmt.Errorf("cannot set auto_vacuum: %w", err)
+		}
+		if _, err := s.db.ExecContext(ctx, "VACUUM"); err != nil {
+			return fmt.Errorf("cannot vacuum database: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateLegacyTable copies a single-table cache into the normalized layout
+// and drops it, all in one transaction. Later tables win on key conflicts.
+func (s *ReasoningStore) migrateLegacyTable(ctx context.Context, table string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	nowMs := time.Now().UnixMilli()
+	total := 0
+	lastRowID := int64(-1 << 63)
+	for {
+		// created_at is text written by bun ("2006-01-02 15:04:05.999999+00:00")
+		// or a unix timestamp (REAL) written by the Python version.
+		rows, err := tx.QueryContext(ctx, `
+			SELECT rowid, key, reasoning,
+			       CASE typeof(created_at)
+			         WHEN 'integer' THEN CAST(created_at * 1000 AS INTEGER)
+			         WHEN 'real'    THEN CAST(created_at * 1000 AS INTEGER)
+			         ELSE CAST(strftime('%s', substr(created_at, 1, 19)) AS INTEGER) * 1000
+			       END
+			  FROM `+table+`
+			 WHERE rowid > ?
+			 ORDER BY rowid
+			 LIMIT ?`, lastRowID, legacyMigrationPageSize)
+		if err != nil {
+			return 0, err
+		}
+		type legacyRow struct {
+			key, reasoning string
+			createdAt      sql.NullInt64
+		}
+		page := make([]legacyRow, 0, legacyMigrationPageSize)
+		for rows.Next() {
+			var r legacyRow
+			if err := rows.Scan(&lastRowID, &r.key, &r.reasoning, &r.createdAt); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			page = append(page, r)
+		}
+		if err := rows.Close(); err != nil {
+			return 0, err
+		}
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		for _, r := range page {
+			if r.reasoning == "" {
+				continue
+			}
+			createdAt := nowMs
+			if r.createdAt.Valid && r.createdAt.Int64 > 0 {
+				createdAt = r.createdAt.Int64
+			}
+			hash := sha256Hex(r.reasoning)
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO reasoning_texts(hash, reasoning) VALUES (?, ?) ON CONFLICT(hash) DO NOTHING`,
+				hash, r.reasoning,
+			); err != nil {
+				return 0, err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO reasoning_keys(key, hash, created_at) VALUES (?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET hash = excluded.hash, created_at = excluded.created_at`,
+				r.key, hash, createdAt,
+			); err != nil {
+				return 0, err
+			}
+			total++
+		}
+		if len(page) < legacyMigrationPageSize {
+			break
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, "DROP TABLE "+table); err != nil {
+		return 0, err
+	}
+	return total, tx.Commit()
+}
+
+// tableExists reports whether a table is present in the SQLite database.
+func tableExists(ctx context.Context, db *bun.DB, name string) (bool, error) {
+	var count int
+	if err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", name,
+	).Scan(&count); err != nil {
+		return false, fmt.Errorf("cannot inspect sqlite schema for %s: %w", name, err)
+	}
+	return count > 0, nil
+}
+
+// Close prunes and closes the database.
 func (s *ReasoningStore) Close(ctx context.Context) error {
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.Close")
-	defer span.End()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
 	}
 	s.closed = true
-	_ = s.pruneLocked(context.Background())
+	_ = s.prune(context.WithoutCancel(ctx))
 	return s.db.Close()
 }
 
-// BeginBatch starts buffering put() calls for the current streaming request.
-// Only one batch can be active at a time (SQLite is single-connection).
-func (s *ReasoningStore) BeginBatch() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.batchBuf = make([]batchItem, 0, 32)
-	s.batching = true
-}
-
-// EndBatch flushes buffered puts and returns the number of rows written.
-func (s *ReasoningStore) EndBatch(ctx context.Context) (int, error) {
-
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.EndBatch")
-	defer span.End()
-
-	s.mu.Lock()
-	items := s.batchBuf
-	s.batchBuf = nil
-	s.batching = false
-	s.mu.Unlock()
-
-	if len(items) == 0 {
-		return 0, nil
-	}
-	now := time.Now()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("cannot begin batch transaction: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	for _, item := range items {
-		if _, err := tx.NewInsert().
-			Model(&models.ReasoningCacheEntry{
-				Key:         item.key,
-				Reasoning:   item.reasoning,
-				MessageJSON: item.messageJSON,
-				CreatedAt:   now,
-			}).
-			On("CONFLICT(key) DO UPDATE SET reasoning = excluded.reasoning, message_json = excluded.message_json, created_at = excluded.created_at").
-			Exec(ctx); err != nil {
-			return 0, fmt.Errorf("cannot insert batch item: %w", err)
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("cannot commit batch transaction: %w", err)
-	}
-
-	putTotal := s.putCount.Add(int64(len(items)))
-	if putTotal%s.pruneInterval == 0 {
-		_ = s.Prune(ctx)
-	}
-
-	return len(items), nil
-}
-
-// Put stores a reasoning cache entry.
-func (s *ReasoningStore) Put(
-	ctx context.Context,
-	key,
-	reasoning string,
-	message map[string]any,
-) error {
-
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.Put")
-	defer span.End()
-	if reasoning == "" {
-		return nil
-	}
-	msgJSON, err := json.Marshal(message)
-	if err != nil {
-		return fmt.Errorf("cannot marshal message: %w", err)
-	}
-
-	s.mu.Lock()
-	if s.batching {
-		s.batchBuf = append(s.batchBuf, batchItem{
-			key:         key,
-			reasoning:   reasoning,
-			messageJSON: string(msgJSON),
-			createdAt:   time.Now(),
-		})
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-
-	return s.putDirect(ctx, key, reasoning, string(msgJSON))
-}
-
-// Get retrieves reasoning_content by key.
-func (s *ReasoningStore) Get(
-	ctx context.Context,
-	key string,
-) (string, error) {
-
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.Get")
-	defer span.End()
-	entry := new(models.ReasoningCacheEntry)
-	err := s.db.NewSelect().
-		Model(entry).
-		Where("key = ?", key).
-		Limit(1).
-		Scan(ctx)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return "", nil
-		}
-		return "", fmt.Errorf("cannot get reasoning key %s: %w", key, err)
-	}
-	return entry.Reasoning, nil
-}
-
-// StoreAssistantMessage stores reasoning for an assistant message under multiple keys.
+// StoreAssistantMessage stores reasoning for an assistant message under all
+// of its lookup keys in a single transaction. Returns the number of keys.
 func (s *ReasoningStore) StoreAssistantMessage(
 	ctx context.Context,
 	message map[string]any,
 	scope, cacheNamespace string,
 	priorMessages []models.Message,
 ) (int, error) {
-
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.StoreAssistantMessage")
-	defer span.End()
 	if message["role"] != "assistant" {
 		return 0, nil
 	}
@@ -329,30 +296,66 @@ func (s *ReasoningStore) StoreAssistantMessage(
 		return 0, nil
 	}
 
+	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.StoreAssistantMessage")
+	defer span.End()
+
 	keys := scopedReasoningKeys(message, scope)
 	if cacheNamespace != "" && priorMessages != nil {
 		keys = append(keys, portableReasoningKeys(message, cacheNamespace, priorMessages)...)
 	}
+	keys = dedupe(keys)
+	span.SetAttributes(attribute.Int("keys", len(keys)))
 
-	// Deduplicate
-	seen := make(map[string]struct{})
-	unique := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if _, ok := seen[k]; !ok {
-			seen[k] = struct{}{}
-			unique = append(unique, k)
-		}
+	if err := s.storeKeys(ctx, keys, reasoning); err != nil {
+		span.RecordError(err)
+		return 0, err
 	}
-
-	for _, k := range unique {
-		if err := s.Put(ctx, k, reasoning, message); err != nil {
-			return 0, err
-		}
-	}
-	return len(unique), nil
+	s.notePuts(ctx, len(keys))
+	return len(keys), nil
 }
 
-// LookupForMessage searches for reasoning_content using multiple lookup keys.
+func (s *ReasoningStore) storeKeys(ctx context.Context, keys []string, reasoning string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	hash := sha256Hex(reasoning)
+	now := time.Now().UnixMilli()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("cannot begin transaction: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO reasoning_texts(hash, reasoning) VALUES (?, ?) ON CONFLICT(hash) DO NOTHING`,
+		hash, reasoning,
+	); err != nil {
+		return fmt.Errorf("cannot store reasoning: %w", err)
+	}
+	for _, key := range keys {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO reasoning_keys(key, hash, created_at) VALUES (?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET hash = excluded.hash, created_at = excluded.created_at`,
+			key, hash, now,
+		); err != nil {
+			return fmt.Errorf("cannot store reasoning key: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// notePuts prunes once every pruneInterval stored keys.
+func (s *ReasoningStore) notePuts(ctx context.Context, n int) {
+	total := s.putCount.Add(int64(n))
+	if total/s.pruneInterval != (total-int64(n))/s.pruneInterval {
+		_ = s.Prune(context.WithoutCancel(ctx))
+	}
+}
+
+// LookupForMessage returns cached reasoning for a message, trying its keys
+// in priority order (exact signature first, tool-name fallback last) with a
+// single query.
 func (s *ReasoningStore) LookupForMessage(
 	ctx context.Context,
 	message map[string]any,
@@ -362,155 +365,149 @@ func (s *ReasoningStore) LookupForMessage(
 
 	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.LookupForMessage")
 	defer span.End()
+
 	keys := scopedReasoningKeys(message, scope)
 	if cacheNamespace != "" && len(priorMessages) > 0 {
 		keys = append(keys, portableReasoningKeys(message, cacheNamespace, priorMessages)...)
 	}
+	keys = dedupe(keys)
 
-	for _, key := range keys {
-		reasoning, err := s.Get(ctx, key)
-		if err != nil {
-			return "", err
-		}
-		if reasoning != "" {
+	found, err := s.lookupKeys(ctx, keys)
+	if err != nil {
+		span.RecordError(err)
+		return "", err
+	}
+	for i, key := range keys {
+		if reasoning, ok := found[key]; ok {
+			span.SetAttributes(attribute.Int("hit_key_index", i))
 			return reasoning, nil
 		}
 	}
+	span.SetAttributes(attribute.Int("hit_key_index", -1))
 	return "", nil
 }
 
-// BackfillPortableAliases writes portable cache keys for a message.
-func (s *ReasoningStore) BackfillPortableAliases(
-	ctx context.Context,
-	message map[string]any,
-	reasoning, cacheNamespace string,
-	priorMessages []models.Message,
-) (int, error) {
-
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.BackfillPortableAliases")
-	defer span.End()
-	if reasoning == "" {
-		return 0, nil
-	}
-	keys := portableReasoningKeys(message, cacheNamespace, priorMessages)
+func (s *ReasoningStore) lookupKeys(ctx context.Context, keys []string) (map[string]string, error) {
 	if len(keys) == 0 {
-		return 0, nil
+		return nil, nil
 	}
-
-	msgWithReasoning := make(map[string]any)
-	maps.Copy(msgWithReasoning, message)
-	msgWithReasoning["reasoning_content"] = reasoning
-
-	deduped := make([]string, 0, len(keys))
-	seen := make(map[string]struct{})
-	for _, k := range keys {
-		if _, ok := seen[k]; !ok {
-			seen[k] = struct{}{}
-			deduped = append(deduped, k)
+	args := make([]any, len(keys))
+	for i, k := range keys {
+		args[i] = k
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT k.key, t.reasoning
+		   FROM reasoning_keys k
+		   JOIN reasoning_texts t ON t.hash = k.hash
+		  WHERE k.key IN (?`+strings.Repeat(",?", len(keys)-1)+`)`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("cannot look up reasoning: %w", err)
+	}
+	defer rows.Close()
+	found := make(map[string]string, len(keys))
+	for rows.Next() {
+		var key, reasoning string
+		if err := rows.Scan(&key, &reasoning); err != nil {
+			return nil, fmt.Errorf("cannot read reasoning row: %w", err)
 		}
+		found[key] = reasoning
 	}
-
-	for _, k := range deduped {
-		if err := s.Put(ctx, k, reasoning, msgWithReasoning); err != nil {
-			return 0, err
-		}
-	}
-	return len(deduped), nil
+	return found, rows.Err()
 }
 
-// Clear removes all entries from the cache and returns the count.
+// Clear removes all entries and returns the number of keys removed.
 func (s *ReasoningStore) Clear(ctx context.Context) (int, error) {
 
 	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.Clear")
 	defer span.End()
+
 	var count int
-	err := s.db.NewSelect().
-		Model((*models.ReasoningCacheEntry)(nil)).
-		ColumnExpr("COUNT(*)").
-		Scan(ctx, &count)
-	if err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM reasoning_keys").Scan(&count); err != nil {
 		return 0, fmt.Errorf("cannot count cache entries: %w", err)
 	}
-
-	_, err = s.db.NewDelete().
-		Model((*models.ReasoningCacheEntry)(nil)).
-		Where("1=1").
-		Exec(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("cannot clear cache: %w", err)
+	for _, stmt := range []string{"DELETE FROM reasoning_keys", "DELETE FROM reasoning_texts", "PRAGMA incremental_vacuum"} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return 0, fmt.Errorf("cannot clear cache: %w", err)
+		}
 	}
 	return count, nil
 }
 
-// Prune removes expired entries and enforces row limits.
+// Prune removes expired keys, enforces the key limit, drops reasoning texts
+// no key points to anymore and returns freed pages to the filesystem.
 func (s *ReasoningStore) Prune(ctx context.Context) error {
 
 	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.Prune")
 	defer span.End()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pruneLocked(ctx)
-}
 
-func (s *ReasoningStore) pruneLocked(ctx context.Context) error {
-
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.pruneLocked")
-	defer span.End()
-
-	// Age-based pruning
-	if s.maxAge > 0 {
-		cutoff := time.Now().Add(-s.maxAge)
-		_, err := s.db.NewDelete().
-			Model((*models.ReasoningCacheEntry)(nil)).
-			Where("created_at < ?", cutoff).
-			Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("cannot prune by age: %w", err)
-		}
+	if err := s.prune(ctx); err != nil {
+		span.RecordError(err)
+		return err
 	}
-
-	// Row count pruning
-	if s.maxRows > 0 {
-		_, err := s.db.NewRaw(`
-			DELETE FROM reasoning_cache
-			WHERE key NOT IN (
-				SELECT key FROM reasoning_cache
-				ORDER BY created_at DESC
-				LIMIT ?
-			)
-		`, s.maxRows).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("cannot prune by row count: %w", err)
-		}
-	}
-
 	return nil
 }
 
-func (s *ReasoningStore) putDirect(
-	ctx context.Context,
-	key, reasoning,
-	messageJSON string,
-) error {
-	ctx, span := otel_ctx.Tracer(ctx).Start(ctx, "store.putDirect")
-	defer span.End()
-
-	_, err := s.db.NewInsert().
-		Model(&models.ReasoningCacheEntry{
-			Key:         key,
-			Reasoning:   reasoning,
-			MessageJSON: messageJSON,
-			CreatedAt:   time.Now().UTC(),
-		}).
-		On("CONFLICT(key) DO UPDATE SET reasoning = excluded.reasoning, message_json = excluded.message_json, created_at = excluded.created_at").
-		Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("cannot put reasoning key: %w", err)
+func (s *ReasoningStore) prune(ctx context.Context) error {
+	if s.maxAge > 0 {
+		cutoff := time.Now().Add(-s.maxAge).UnixMilli()
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM reasoning_keys WHERE created_at < ?", cutoff); err != nil {
+			return fmt.Errorf("cannot prune by age: %w", err)
+		}
 	}
+	if s.maxRows > 0 {
+		if _, err := s.db.ExecContext(ctx,
+			`DELETE FROM reasoning_keys WHERE key IN (
+				SELECT key FROM reasoning_keys ORDER BY created_at DESC LIMIT -1 OFFSET ?
+			)`, s.maxRows); err != nil {
+			return fmt.Errorf("cannot prune by row count: %w", err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM reasoning_texts
+		  WHERE NOT EXISTS (SELECT 1 FROM reasoning_keys k WHERE k.hash = reasoning_texts.hash)`,
+	); err != nil {
+		return fmt.Errorf("cannot prune orphaned reasoning: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, "PRAGMA incremental_vacuum"); err != nil {
+		return fmt.Errorf("cannot vacuum: %w", err)
+	}
+	return nil
+}
 
-	putTotal := s.putCount.Add(1)
-	if putTotal%s.pruneInterval == 0 {
-		_ = s.pruneLocked(ctx)
+func dedupe(keys []string) []string {
+	seen := make(map[string]struct{}, len(keys))
+	unique := keys[:0:0]
+	for _, k := range keys {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			unique = append(unique, k)
+		}
+	}
+	return unique
+}
+
+// ---------------------------------------------------------------------------
+// Key derivation helpers (port of reasoning_store.py). Keys must stay
+// byte-identical across versions: legacy rows are migrated as-is.
+// ---------------------------------------------------------------------------
+
+// toolCallMaps returns the message's tool calls regardless of whether they
+// were decoded from JSON ([]any) or built in Go ([]map[string]any, e.g. by the
+// stream accumulator). Both shapes must derive identical cache keys.
+func toolCallMaps(msg map[string]any) []map[string]any {
+	switch tcs := msg["tool_calls"].(type) {
+	case []map[string]any:
+		return tcs
+	case []any:
+		out := make([]map[string]any, 0, len(tcs))
+		for _, tc := range tcs {
+			if tcMap, ok := tc.(map[string]any); ok {
+				out = append(out, tcMap)
+			}
+		}
+		return out
 	}
 	return nil
 }
@@ -557,27 +554,21 @@ func toolCallSignature(tc map[string]any) string {
 }
 
 func toolCallIDs(msg map[string]any) []string {
-	tcs, _ := msg["tool_calls"].([]any)
 	ids := make([]string, 0)
-	for _, tc := range tcs {
-		if tcMap, ok := tc.(map[string]any); ok {
-			if id, ok := tcMap["id"].(string); ok && id != "" {
-				ids = append(ids, id)
-			}
+	for _, tcMap := range toolCallMaps(msg) {
+		if id, ok := tcMap["id"].(string); ok && id != "" {
+			ids = append(ids, id)
 		}
 	}
 	return ids
 }
 
 func toolCallNames(msg map[string]any) []string {
-	tcs, _ := msg["tool_calls"].([]any)
 	names := make([]string, 0)
-	for _, tc := range tcs {
-		if tcMap, ok := tc.(map[string]any); ok {
-			if fn, ok := tcMap["function"].(map[string]any); ok {
-				if name, ok := fn["name"].(string); ok && name != "" {
-					names = append(names, name)
-				}
+	for _, tcMap := range toolCallMaps(msg) {
+		if fn, ok := tcMap["function"].(map[string]any); ok {
+			if name, ok := fn["name"].(string); ok && name != "" {
+				names = append(names, name)
 			}
 		}
 	}
@@ -585,12 +576,9 @@ func toolCallNames(msg map[string]any) []string {
 }
 
 func messageSignature(msg map[string]any) string {
-	tcs, _ := msg["tool_calls"].([]any)
 	normalizedTCs := make([]map[string]any, 0)
-	for _, tc := range tcs {
-		if tcMap, ok := tc.(map[string]any); ok {
-			normalizedTCs = append(normalizedTCs, normalizeToolCall(tcMap))
-		}
+	for _, tcMap := range toolCallMaps(msg) {
+		normalizedTCs = append(normalizedTCs, normalizeToolCall(tcMap))
 	}
 
 	content, _ := msg["content"].(string)
@@ -609,11 +597,8 @@ func scopedReasoningKeys(msg map[string]any, scope string) []string {
 		keys = append(keys, fmt.Sprintf("scope:%s:tool_call:%s", scope, id))
 	}
 
-	tcs, _ := msg["tool_calls"].([]any)
-	for _, tc := range tcs {
-		if tcMap, ok := tc.(map[string]any); ok {
-			keys = append(keys, fmt.Sprintf("scope:%s:tool_call_signature:%s", scope, toolCallSignature(tcMap)))
-		}
+	for _, tcMap := range toolCallMaps(msg) {
+		keys = append(keys, fmt.Sprintf("scope:%s:tool_call_signature:%s", scope, toolCallSignature(tcMap)))
 	}
 
 	for _, name := range toolCallNames(msg) {
@@ -669,11 +654,8 @@ func portableReasoningKeys(msg map[string]any, cacheNamespace string, priorMsgs 
 		keys = append(keys, fmt.Sprintf("namespace:%s:turn:%s:tool_call:%s", cacheNamespace, turnSig, id))
 	}
 
-	tcs, _ := msg["tool_calls"].([]any)
-	for _, tc := range tcs {
-		if tcMap, ok := tc.(map[string]any); ok {
-			keys = append(keys, fmt.Sprintf("namespace:%s:turn:%s:tool_call_signature:%s", cacheNamespace, turnSig, toolCallSignature(tcMap)))
-		}
+	for _, tcMap := range toolCallMaps(msg) {
+		keys = append(keys, fmt.Sprintf("namespace:%s:turn:%s:tool_call_signature:%s", cacheNamespace, turnSig, toolCallSignature(tcMap)))
 	}
 
 	for _, name := range toolCallNames(msg) {

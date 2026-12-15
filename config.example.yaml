@@ -36,3 +36,8 @@ max_concurrent_requests: 10
 # Default: 0 (disabled).
 max_messages: 200
 max_prompt_tokens: 0
+
+# Retries on DeepSeek 429/5xx or connection errors, before any byte reaches
+# Cursor. request_timeout bounds the wait for response headers and the
+# silence between stream chunks, not the total response time.
+upstream_max_retries: 2

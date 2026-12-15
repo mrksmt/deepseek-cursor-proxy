@@ -8,7 +8,8 @@ services:
     restart: unless-stopped
     ports:
       - "${DEEPSEEK_HOST_PORT:-9000}:9000"
-      - "4040:4040"
+      # ngrok inspector shows full request bodies: keep it on localhost.
+      - "127.0.0.1:4040:4040"
     volumes:
       - deepseek-proxy-data:/data
     environment:
@@ -26,14 +27,19 @@ services:
       # - DEEPSEEK_MISSING_REASONING_STRATEGY=recover
       # - DEEPSEEK_VERBOSE=true
       # - DEEPSEEK_CORS=true
+      # Wait for response headers and max silence between stream chunks,
+      # not the total response time: long reasoning streams are not cut off.
       - DEEPSEEK_REQUEST_TIMEOUT=120
+      # Retries on DeepSeek 429/5xx/connection errors before Cursor sees anything.
+      # - DEEPSEEK_UPSTREAM_MAX_RETRIES=2
+      # - DEEPSEEK_MAX_CONCURRENT_REQUESTS=10
       # - DEEPSEEK_MAX_REQUEST_BODY_BYTES=20971520
       # Trim oldest conversation rounds above this message count (0 disables).
       # Cursor's own window (200k-300k) fills from accumulated history long
       # before DeepSeek's does, so this is what prevents Cursor's silent
       # self-summarization. Soft cap: cuts land on round boundaries.
       # Per-request override via a named model suffix, e.g. "deepseek-flash:mm120".
-# Suffix order does not matter: "deepseek-flash:nothink:mm200:low" also works.
+      # Suffix order does not matter: "deepseek-flash:nothink:mm200:low" also works.
       - DEEPSEEK_MAX_MESSAGES=200
       # - DEEPSEEK_MAX_PROMPT_TOKENS=0
       - DEEPSEEK_NGROK=${DEEPSEEK_NGROK:-true}

@@ -3,7 +3,7 @@ module github.com/mrksmt/deepseek-cursor-proxy
 go 1.27
 
 require (
-	github.com/cenkalti/backoff/v5 v5.0.3
+	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/labstack/echo-opentelemetry v0.0.3
 	github.com/labstack/echo/v5 v5.3.1
 	github.com/spf13/cobra v1.10.2

@@ -64,7 +64,6 @@ add_string_flag DEEPSEEK_BASE_URL base-url
 add_string_flag DEEPSEEK_THINKING thinking
 add_string_flag DEEPSEEK_REASONING_EFFORT reasoning-effort
 add_string_flag DEEPSEEK_REASONING_CONTENT_PATH reasoning-content-path
-add_string_flag DEEPSEEK_TRACE_DIR trace-dir
 add_string_flag DEEPSEEK_CONFIG_PATH config
 add_string_flag DEEPSEEK_REQUEST_TIMEOUT request-timeout
 add_string_flag DEEPSEEK_MAX_REQUEST_BODY_BYTES max-request-body-bytes
@@ -73,6 +72,8 @@ add_string_flag DEEPSEEK_REASONING_CACHE_MAX_ROWS reasoning-cache-max-rows
 add_string_flag DEEPSEEK_MAX_MESSAGES max-messages
 add_string_flag DEEPSEEK_MAX_PROMPT_TOKENS max-prompt-tokens
 add_string_flag DEEPSEEK_MISSING_REASONING_STRATEGY missing-reasoning-strategy
+add_string_flag DEEPSEEK_MAX_CONCURRENT_REQUESTS max-concurrent-requests
+add_string_flag DEEPSEEK_UPSTREAM_MAX_RETRIES upstream-max-retries
 if [ "${DEEPSEEK_CLEAR_REASONING_CACHE:-}" = "1" ] || [ "${DEEPSEEK_CLEAR_REASONING_CACHE:-}" = "true" ]; then
     ARGS="$ARGS --clear-reasoning-cache"
 fi
