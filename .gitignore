@@ -19,6 +19,9 @@ dist/
 env/
 venv/
 
+# Local concern log — never commit (agent observations / open doubts)
+docs/CONCERNS.local.md
+
 # Local config and caches
 .deepseek-cursor-proxy/
 .deepseek-cursor-reasoning.sqlite3*

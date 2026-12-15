@@ -19,7 +19,7 @@ func TestNormalizeMessage_PreservesRecoveryNoticeInsideThinkingBlock(t *testing.
 			"some prior reasoning\n</details>\n\nvisible reply",
 	}
 
-	msg, _, _, _ := normalizeMessage(context.Background(), raw, nil, "", false, true, nil)
+	msg, _, _, _ := normalizeMessage(context.Background(), raw, nil, "", false, true, false, nil)
 	if !hasRecoveryNotice(msg) {
 		t.Fatalf("expected recovery notice marker to survive thinking-block strip, got %q", msg.Content)
 	}

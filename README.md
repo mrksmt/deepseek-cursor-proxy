@@ -117,12 +117,12 @@ docker run -d --name jaeger \
 | `DEEPSEEK_MODEL` | `deepseek-flash` | Модель по умолчанию (V4.1-Flash) |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | Адрес DeepSeek API |
 | `DEEPSEEK_NGROK` | `true` | Включить ngrok-туннель |
-| `DEEPSEEK_REASONING_EFFORT` | `medium` | Уровень reasoning: low, medium, high, max |
+| `DEEPSEEK_REASONING_EFFORT` | `medium` | Уровень reasoning: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, `max` (другие значения отклоняются при старте). На запрос — суффиксом модели, например `deepseek-flash:max` |
 | `DEEPSEEK_DISPLAY_REASONING` | `true` | Показывать reasoning в ответе |
 | `DEEPSEEK_COLLAPSIBLE_REASONING` | `true` | Сворачивать reasoning в `<details>` |
-| `DEEPSEEK_REQUEST_TIMEOUT` | `300` | Таймаут запроса к DeepSeek (сек) |
+| `DEEPSEEK_REQUEST_TIMEOUT` | `300` | Таймаут ожидания заголовков и паузы между чанками стрима (сек), не общий лимит ответа |
 | `DEEPSEEK_OTEL_ENDPOINT` | `host.docker.internal:14317` | OTLP gRPC эндпоинт Jaeger (локальный коллектор слушает 14317 → 4317) |
-| `DEEPSEEK_MAX_MESSAGES` | `0` (выключено) | Обрезка истории: держать не больше N сообщений |
+| `DEEPSEEK_MAX_MESSAGES` | `200` | Обрезка истории: держать не больше N сообщений (0 — выключено) |
 | `DEEPSEEK_MAX_PROMPT_TOKENS` | `0` (выключено) | Грубый потолок оценочного размера промпта |
 | `NGROK_AUTHTOKEN` | — | Токен ngrok (обязателен) |
 | `NGROK_HEARTBEAT_INTERVAL` | `45s` | Как часто агент шлёт heartbeat (дефолт ngrok: `10s`) |

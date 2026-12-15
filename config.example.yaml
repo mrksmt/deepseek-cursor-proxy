@@ -6,7 +6,8 @@
 base_url: https://api.deepseek.com
 model: deepseek-flash
 thinking: enabled
-reasoning_effort: max
+# One of: none, minimal, low, medium, high, xhigh, ultra, max.
+reasoning_effort: medium
 display_reasoning: true
 collapsible_reasoning: true
 

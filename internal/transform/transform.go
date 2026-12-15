@@ -40,6 +40,38 @@ func incStoreLookups(ctx context.Context) {
 	}
 }
 
+// recoveryStats records how missing reasoning_content was repaired while a
+// request was prepared. It lives in the context so normalizeMessage can report
+// it without widening its return values.
+type recoveryStats struct {
+	embedded    int
+	placeholder int
+}
+
+type recoveryStatsKey struct{}
+
+func withRecoveryStats(ctx context.Context) context.Context {
+	return context.WithValue(ctx, recoveryStatsKey{}, &recoveryStats{})
+}
+
+func getRecoveryStats(ctx context.Context) *recoveryStats {
+	if p, ok := ctx.Value(recoveryStatsKey{}).(*recoveryStats); ok {
+		return p
+	}
+	return &recoveryStats{}
+}
+
+func noteRecovered(ctx context.Context, kind string) {
+	if p, ok := ctx.Value(recoveryStatsKey{}).(*recoveryStats); ok {
+		switch kind {
+		case "embedded":
+			p.embedded++
+		case "placeholder":
+			p.placeholder++
+		}
+	}
+}
+
 // Supported request fields that are forwarded to the upstream.
 var supportedRequestFields = map[string]bool{
 	"model":             true,
@@ -79,11 +111,13 @@ var allMessageFields = map[string]bool{
 }
 
 // Effort aliases map various effort levels to normalized values.
-var effortAliases = map[string]string{
-	"low":  "low",
-	"high": "high",
-	"max":  "max",
-}
+var effortAliases = func() map[string]string {
+	m := make(map[string]string, len(models.SupportedReasoningEfforts))
+	for _, e := range models.SupportedReasoningEfforts {
+		m[e] = e
+	}
+	return m
+}()
 
 // Recovery notice text constants.
 const (
@@ -93,7 +127,54 @@ const (
 		"thinking-mode tool-call reasoning_content was unavailable. Older " +
 		"unrecoverable tool-call history was omitted; continue using only the " +
 		"remaining recovered context."
+	// RecoveryPlaceholderReasoning is the minimal valid reasoning_content sent
+	// for a thinking-mode tool-call history entry whose original reasoning is
+	// unrecoverable. DeepSeek rejects the whole request (400) when such a
+	// message has no reasoning_content; an explicit marker keeps the tool
+	// context intact and lets the agent continue. It is deliberately short:
+	// it is prompt history, not a place for invented reasoning.
+	RecoveryPlaceholderReasoning = "deepseek-cursor-proxy: the original reasoning_content for this message was unavailable; continue from the visible conversation and tool results."
 )
+
+// extractEmbeddedReasoning pulls reasoning text out of Cursor's visible
+// thinking blocks (<think>...</think> or collapsible <details>) before the
+// block is stripped from assistant content. The proxy mirrors reasoning into
+// content when display_reasoning is enabled, so Cursor often echoes the exact
+// reasoning back even when the SQLite cache has no row for it.
+func extractEmbeddedReasoning(content string) string {
+	blocks := cursorThinkingBlockRE.FindAllString(content, -1)
+	if len(blocks) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		lower := strings.ToLower(block)
+		var inner string
+		if strings.HasPrefix(strings.TrimSpace(lower), "<details") {
+			start := strings.Index(lower, "</summary>")
+			if start >= 0 {
+				start += len("</summary>")
+				end := strings.LastIndex(lower, "</details>")
+				if end > start {
+					inner = block[start:end]
+				}
+			}
+		} else {
+			openEnd := strings.Index(block, ">")
+			closeStart := strings.LastIndex(lower, "</think")
+			if closeStart < 0 {
+				closeStart = strings.LastIndex(lower, "</thinking")
+			}
+			if openEnd >= 0 && closeStart > openEnd {
+				inner = block[openEnd+1 : closeStart]
+			}
+		}
+		if trimmed := strings.TrimSpace(inner); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n"))
+}
 
 var cursorThinkingBlockRE = regexp.MustCompile(`(?is)(?:<(?:think|thinking)\b[^>]*>[\s\S]*?(?:</(?:think|thinking)>|\z)|<details\b[^>]*>\s*<summary\b[^>]*>\s*Thinking\s*</summary>[\s\S]*?(?:</details>|\z))\s*`)
 
@@ -102,8 +183,13 @@ func NormalizeReasoningEffort(value string) string {
 	if alias, ok := effortAliases[strings.TrimSpace(strings.ToLower(value))]; ok {
 		return alias
 	}
-	return "high"
+	return DefaultReasoningEffort
 }
+
+// DefaultReasoningEffort is used when an effort value is not recognized.
+// Config validation rejects unknown values at startup, so this only matters
+// for callers that bypass it.
+const DefaultReasoningEffort = "medium"
 
 // ParseModelSuffixes extracts a reasoning effort, a thinking toggle and a
 // history cap encoded as model name suffixes, e.g. "deepseek-flash:max",
@@ -122,6 +208,15 @@ func NormalizeReasoningEffort(value string) string {
 // Known suffixes are stripped from the returned model name; the base model is
 // returned unchanged when a suffix is not recognized.
 func ParseModelSuffixes(model string) (base string, effort string, noThink bool, maxMessages int) {
+	base, effort, noThink, maxMessages, _ = parseModelSuffixes(model)
+	return base, effort, noThink, maxMessages
+}
+
+// parseModelSuffixes is ParseModelSuffixes plus an explicit "cap present" flag:
+// mm0 is a valid override that disables the configured cap, which is
+// indistinguishable from "no mm suffix" when only the numeric value is
+// returned.
+func parseModelSuffixes(model string) (base string, effort string, noThink bool, maxMessages int, hasMaxMessages bool) {
 	parts := strings.Split(model, ":")
 	base = parts[0]
 
@@ -132,7 +227,7 @@ func ParseModelSuffixes(model string) (base string, effort string, noThink bool,
 	if len(parts) > 1 {
 		for _, p := range parts[1:] {
 			if !strings.EqualFold(p, "nothink") && !isKnownEffort(p) && !isMaxMessagesToken(p) {
-				return model, "", false, 0
+				return model, "", false, 0, false
 			}
 		}
 		for _, p := range parts[1:] {
@@ -141,12 +236,13 @@ func ParseModelSuffixes(model string) (base string, effort string, noThink bool,
 				noThink = true
 			case isMaxMessagesToken(p):
 				maxMessages = parseMaxMessagesToken(p)
+				hasMaxMessages = true
 			case isKnownEffort(p):
 				effort = p
 			}
 		}
 	}
-	return base, effort, noThink, maxMessages
+	return base, effort, noThink, maxMessages, hasMaxMessages
 }
 
 // isMaxMessagesToken reports whether a model suffix token is a history-cap
@@ -456,8 +552,9 @@ func PrepareUpstreamRequest(
 	authorization string,
 ) *models.PreparedRequest {
 
-	// Initialize store lookups counter in context
+	// Initialize store lookups and recovery counters in context
 	ctx = withStoreLookupsCounter(ctx)
+	ctx = withRecoveryStats(ctx)
 
 	clientModel, _ := payload["model"].(string)
 	if clientModel == "" {
@@ -467,12 +564,12 @@ func PrepareUpstreamRequest(
 	// A reasoning effort, thinking toggle and per-request history cap may be
 	// encoded in the model name suffix (e.g. "deepseek-flash:max",
 	// "deepseek-flash:low:nothink", "deepseek-flash:low:nothink:120").
-	originalModel, modelEffort, modelNoThink, modelMaxMessages := ParseModelSuffixes(clientModel)
+	originalModel, modelEffort, modelNoThink, modelMaxMessages, hasMaxMessages := parseModelSuffixes(clientModel)
 
-	// The numeric suffix overrides max_messages for this request only; 0
-	// means "no suffix given" and falls back to the configured value.
+	// The numeric suffix overrides max_messages for this request only. An
+	// explicit mm0 means "no cap" and must override a configured limit.
 	effectiveMaxMessages := cfg.MaxMessages
-	if modelMaxMessages > 0 {
+	if hasMaxMessages {
 		effectiveMaxMessages = modelMaxMessages
 	}
 
@@ -540,6 +637,7 @@ func PrepareUpstreamRequest(
 	}
 	thinkingEnabled := thinking == "enabled"
 	thinkingDisabled := thinking == "disabled"
+	recoverMissing := thinkingEnabled && cfg.MissingReasoningStrategy == "recover"
 	effort := cfg.ReasoningEffort
 	if modelEffort != "" {
 		effort = modelEffort
@@ -576,21 +674,26 @@ func PrepareUpstreamRequest(
 		cfg.UpstreamBaseURL,
 		upstreamModel,
 		thinking,
-		effort,
 		authorization,
 	)
 
-	// Pre-repair normalization
+	// Pre-repair normalization. It runs without the store and without recovery:
+	// its job is to strip Cursor thinking blocks and build the message list used
+	// for truncation and response recording. Truncation must happen BEFORE the
+	// main normalization so dropped rounds cost no SQLite lookups and cannot
+	// trigger recovery. The raw messages kept by truncation are then sent
+	// through the repair pass (with their original content intact, so inline
+	// thinking blocks can still be recovered on a cache miss).
 	rawMessages, _ := payload["messages"].([]any)
-	preRepairMessages, _, _, _ := normalizeMessages(ctx, nil, cacheNamespace, false, !thinkingDisabled, rawMessages...)
+	preRepairMessages, _, _, _ := normalizeMessages(
+		ctx, nil, cacheNamespace, false, !thinkingDisabled, false, rawMessages...,
+	)
 
 	recordResponseMessages := preRepairMessages
 	recordResponseScope := conversationScopeFromMessages(preRepairMessages, cacheNamespace)
-	currentRaw := messagesToRaw(preRepairMessages)
 
 	continuedRecoveryBoundary := false
 	retiredPrefixMessages := 0
-	recoveredCount := 0
 	recoveryDropped := 0
 	recoveryNotice := ""
 	var recoverySteps []models.RecoveryStep
@@ -603,80 +706,27 @@ func PrepareUpstreamRequest(
 	// to ~4 messages every turn — the agent lost its own prior steps and looped.
 	// The boundary marker stays in history for the model to see; it must not
 	// trigger another cut. Only genuine missing reasoning may shrink history.
-	if thinkingEnabled && cfg.MissingReasoningStrategy == "recover" {
+	if recoverMissing {
 		if boundary := activeMessagesFromRecoveryBoundary(preRepairMessages); boundary != nil {
 			continuedRecoveryBoundary = true
 			recoverySteps = append(recoverySteps, boundary.step)
 		}
 	}
 
-	// Main normalization with reasoning repair.
-	// currentRaw MUST be unpacked (currentRaw...): normalizeMessages takes
-	// variadic any, and passing the slice as a single argument collapses the
-	// entire history into one "user" message (fmt.Sprintf of the []any).
-	// That is exactly what produced truncate.before=1 / upstream_count=1
-	// while messages.count still reported the raw Cursor length (244+).
-	messages, patchedCount, missingIndexes, diagnostics := normalizeMessages(
-		ctx,
-		rs,
-		cacheNamespace,
-		thinkingEnabled,
-		!thinkingDisabled,
-		currentRaw...,
-	)
-
-	// Recovery span. Skip the work when thinking is disabled (:nothink):
-	// upstream returns no reasoning_content, so "recover missing reasoning"
-	// cannot succeed and the old code shrank the conversation to the last user
-	// turn for no gain.
-	_, recoveryLoopSpan := otel_ctx.Tracer(ctx).Start(ctx, "transform.recoveryLoop")
-	// Recovery never cuts history. Every cut path (recovery_boundary and
-	// latest_user) removed saved history to make upstream accept the request,
-	// but truncation and recovery mutated the same list while the missing
-	// indexes were renumbered underneath them. Each pass therefore cut deeper
-	// and the conversation collapsed to a handful of messages (300 -> 4), so
-	// the agent forgot its own prior tool calls and repeated them in a loop.
-	// Repairing reasoning content is this loop's job; the repair itself happens
-	// in the normalizeMessages call above, which fills reasoning from the cache.
-	//
-	// Only a diagnostic step is recorded so traces show why recovery was
-	// entered, without touching the message list.
-	if len(missingIndexes) > 0 && thinkingEnabled && cfg.MissingReasoningStrategy == "recover" {
-		recoverySteps = append(recoverySteps, models.RecoveryStep{
-			Strategy:       "none",
-			MissingIndexes: missingIndexes,
-		})
-	}
-	if recoveryLoopSpan.IsRecording() {
-		recoveryLoopSpan.SetAttributes(
-			attribute.Int("recovery.recovered", recoveredCount),
-			attribute.Int("recovery.dropped", recoveryDropped),
-			attribute.String("recovery.strategies", recoveryStrategySummary(recoverySteps)),
-			attribute.Bool("recovery.latest_user_fired", recoveryLatestUserFired(recoverySteps)),
-		)
-	}
-	recoveryLoopSpan.End()
-
 	// Proactive truncation. Cursor's own context window (200k-300k) fills up
 	// from accumulated history long before DeepSeek's does, and when it fills
 	// Cursor silently self-summarizes and the agent forgets context. Trim the
 	// oldest rounds here so the request stays under the limit we control.
 	//
-	// NEVER truncate while the thinking loop is active. A thinking turn ends in
-	// a tool_call, so a naive round-boundary cut drops the assistant tool_call
-	// / tool result pair. Upstream then rejects the request ("assistant message
-	// with tool_calls must be followed by tool messages"), the agent retries the
-	// same call, and the conversation spins in place — the "looping" symptom.
-	// :nothink turns carry no reasoning/tool-call pairing to preserve, so the
-	// history cap still applies there.
-	truncationSkipped := thinkingEnabled && cfg.MissingReasoningStrategy == "recover"
-	debugTruncBefore := len(messages)
-	truncated := 0
-	truncatedTokens := 0
-	if !truncationSkipped {
-		messages, truncated, truncatedTokens = truncateMessages(messages, effectiveMaxMessages, cfg.MaxPromptTokens)
-	}
-	debugTruncAfter := len(messages)
+	// It runs in thinking mode too. truncateMessages only cuts at user-round
+	// boundaries and never inside the latest round, so complete
+	// assistant(tool_calls)/tool chains are kept intact.
+	debugTruncBefore := len(preRepairMessages)
+	_, keptIndexes, truncated, truncatedTokens := truncateMessagesWithIndices(
+		preRepairMessages, effectiveMaxMessages, cfg.MaxPromptTokens,
+	)
+	debugTruncAfter := len(keptIndexes)
+	truncationSkipped := false
 	if debugTruncSpan := otel_ctx.Tracer(ctx); debugTruncSpan != nil {
 		if _, span := debugTruncSpan.Start(ctx, "transform.truncateMessages"); span.IsRecording() {
 			span.SetAttributes(
@@ -692,14 +742,66 @@ func PrepareUpstreamRequest(
 			span.End()
 		}
 	}
-	if truncated > 0 && thinkingEnabled && cfg.MissingReasoningStrategy == "recover" {
-		// Re-derive the recovery boundary view after truncation so a stale
-		// boundary pointing at dropped history is not carried forward. Only the
-		// diagnostic step is recorded; messages must not be cut again here.
-		if boundary := activeMessagesFromRecoveryBoundary(messages); boundary != nil {
-			recoverySteps = append(recoverySteps, boundary.step)
-		}
+
+	// Main normalization with reasoning repair (cache lookup, inline
+	// extraction, placeholder fallback in recover mode) on the trimmed history.
+	// Use the original raw messages for the kept indexes: preRepairMessages has
+	// already stripped Cursor's visible thinking blocks, which are a useful
+	// recovery source when the cache misses.
+	currentRaw := selectRawMessages(rawMessages, keptIndexes)
+	messages, patchedCount, missingIndexes, diagnostics := normalizeMessages(
+		ctx,
+		rs,
+		cacheNamespace,
+		thinkingEnabled,
+		!thinkingDisabled,
+		recoverMissing,
+		currentRaw...,
+	)
+
+	stats := getRecoveryStats(ctx)
+	recoveredCount := stats.embedded + stats.placeholder
+
+	// Recovery span. Skip the work when thinking is disabled (:nothink):
+	// upstream returns no reasoning_content, so "recover missing reasoning"
+	// cannot succeed and there is nothing to repair.
+	_, recoveryLoopSpan := otel_ctx.Tracer(ctx).Start(ctx, "transform.recoveryLoop")
+	// Repairing reasoning content is this loop's job; the repair itself happens
+	// in normalizeMessages: cache hits, inline thinking blocks recovered from
+	// assistant content, and (only in recover mode) a short placeholder so
+	// DeepSeek never receives a thinking-mode tool-call history with missing
+	// reasoning_content (which it rejects with 400).
+	if stats.embedded > 0 {
+		recoverySteps = append(recoverySteps, models.RecoveryStep{
+			Strategy: "embedded_reasoning",
+		})
 	}
+	if stats.placeholder > 0 {
+		recoverySteps = append(recoverySteps, models.RecoveryStep{
+			Strategy: "placeholder_reasoning",
+		})
+	}
+	if len(missingIndexes) > 0 && thinkingEnabled && cfg.MissingReasoningStrategy == "recover" {
+		recoverySteps = append(recoverySteps, models.RecoveryStep{
+			Strategy:       "none",
+			MissingIndexes: missingIndexes,
+		})
+	}
+	// Only a placeholder is a visible history degradation (original reasoning
+	// was truly unavailable). Inline mirrored reasoning is exact, so the chat
+	// should not be spammed with the recovery notice for it.
+	if stats.placeholder > 0 && !continuedRecoveryBoundary && !messagesContainRecoveryNotice(messages) {
+		recoveryNotice = RecoveryNoticeContent
+	}
+	if recoveryLoopSpan.IsRecording() {
+		recoveryLoopSpan.SetAttributes(
+			attribute.Int("recovery.recovered", recoveredCount),
+			attribute.Int("recovery.dropped", recoveryDropped),
+			attribute.String("recovery.strategies", recoveryStrategySummary(recoverySteps)),
+			attribute.Bool("recovery.latest_user_fired", recoveryLatestUserFired(recoverySteps)),
+		)
+	}
+	recoveryLoopSpan.End()
 
 	activeRecordScope := conversationScopeFromMessages(messages, cacheNamespace)
 	recordContexts := responseRecordingContexts(
@@ -1017,6 +1119,7 @@ func normalizeMessage(
 	cacheNamespace string,
 	repairReasoning bool,
 	keepReasoning bool,
+	recoverMissing bool,
 	priorMessages []models.Message,
 ) (
 	normalized models.Message,
@@ -1079,12 +1182,17 @@ func normalizeMessage(
 		normalized.Content = ""
 	}
 
+	embeddedReasoning := ""
 	if normalized.Role == "assistant" {
 		// Cursor often wraps prior assistant content (including our recovery
 		// notice) in a Thinking <details> block when resending history. If we
 		// strip that block wholesale, hasRecoveryNotice goes false and every
 		// subsequent turn re-runs latest_user recovery + re-injects the notice
 		// into the SSE stream. Preserve a marker across the strip.
+		//
+		// The same block contains the mirrored reasoning_content. Capture it
+		// before stripping so recovery can use it when the SQLite cache misses.
+		embeddedReasoning = extractEmbeddedReasoning(normalized.Content)
 		hadRecoveryNotice := strings.Contains(normalized.Content, RecoveryNoticeText)
 		normalized.Content = StripCursorThinkingBlocks(normalized.Content)
 		if hadRecoveryNotice && !strings.Contains(normalized.Content, RecoveryNoticeText) {
@@ -1099,16 +1207,12 @@ func normalizeMessage(
 	if normalized.Role == "assistant" {
 		if !keepReasoning {
 			normalized.ReasoningContent = ""
-		} else if repairReasoning {
-			if normalized.ReasoningContent == "" || !keepReasoning {
-				normalized.ReasoningContent = ""
-				// Check if reasoning is needed (tool context)
-				needsReasoning := assistantNeedsReasoningForToolContext(normalized, priorMessages)
-
-				if needsReasoning && rs != nil {
-					// Build lookup keys and search
+		} else if normalized.ReasoningContent == "" {
+			needsReasoning := assistantNeedsReasoningForToolContext(normalized, priorMessages)
+			if needsReasoning {
+				// 1. Cache lookup by message content/scope.
+				if repairReasoning && rs != nil {
 					scope := conversationScopeFromMessages(priorMessages, cacheNamespace)
-					// Try to find cached reasoning
 					msgMap := messageToMap(normalized)
 					incStoreLookups(ctx)
 					if cached, err := rs.LookupForMessage(ctx, msgMap, scope, cacheNamespace, priorMessages); err == nil && cached != "" {
@@ -1119,9 +1223,27 @@ func normalizeMessage(
 						// hit rewrote every assistant message on every request.
 					}
 				}
+				// 2. Inline thinking block echoed back by Cursor. Used only on a
+				// cache miss: the mirrored text is the exact original reasoning,
+				// so it needs no user-visible recovery notice.
+				if normalized.ReasoningContent == "" && !patched && recoverMissing && embeddedReasoning != "" {
+					normalized.ReasoningContent = embeddedReasoning
+					patched = true
+					noteRecovered(ctx, "embedded")
+				}
 
-				if needsReasoning && !patched {
-					missing = true
+				if normalized.ReasoningContent == "" && !patched {
+					if repairReasoning && recoverMissing {
+						// 3. Safe fallback: DeepSeek rejects a thinking-mode
+						// tool-call history with missing reasoning_content (400).
+						// A short explicit placeholder keeps the tool context
+						// instead of failing the request or gutting history.
+						normalized.ReasoningContent = RecoveryPlaceholderReasoning
+						patched = true
+						noteRecovered(ctx, "placeholder")
+					} else if repairReasoning {
+						missing = true
+					}
 				}
 			}
 		}
@@ -1208,6 +1330,7 @@ func normalizeMessages(
 	cacheNamespace string,
 	repairReasoning bool,
 	keepReasoning bool,
+	recoverMissing bool,
 	rawMessages ...any,
 ) (
 	messages []models.Message,
@@ -1235,6 +1358,7 @@ func normalizeMessages(
 			cacheNamespace,
 			repairReasoning,
 			keepReasoning,
+			recoverMissing,
 			prior,
 		)
 		messages = append(messages, normalized)
@@ -1427,14 +1551,28 @@ func estimateMessageTokens(msg models.Message) int {
 // It returns the possibly-trimmed messages, how many messages were removed,
 // and the estimated tokens removed.
 func truncateMessages(messages []models.Message, maxMessages, maxPromptTokens int) ([]models.Message, int, int) {
+	kept, _, removed, removedTokens := truncateMessagesWithIndices(messages, maxMessages, maxPromptTokens)
+	return kept, removed, removedTokens
+}
+
+// truncateMessagesWithIndices is truncateMessages plus the original indexes of
+// the kept messages. PrepareUpstreamRequest uses the indexes to run the repair
+// pass on the ORIGINAL raw messages (preserving inline thinking blocks) after
+// truncation instead of re-marshalling normalized ones.
+func truncateMessagesWithIndices(messages []models.Message, maxMessages, maxPromptTokens int) ([]models.Message, []int, int, int) {
+	allIndexes := make([]int, len(messages))
+	for i := range allIndexes {
+		allIndexes[i] = i
+	}
+
 	// Kill switch: when both limits are disabled, return the input untouched
 	// before doing any work, so the feature costs nothing and cannot alter a
 	// request when it is off. Zero (or negative) disables a limit.
 	if maxMessages <= 0 && maxPromptTokens <= 0 {
-		return messages, 0, 0
+		return messages, allIndexes, 0, 0
 	}
 	if len(messages) == 0 {
-		return messages, 0, 0
+		return messages, nil, 0, 0
 	}
 
 	leading := leadingSystemMessages(messages)
@@ -1501,12 +1639,20 @@ func truncateMessages(messages []models.Message, maxMessages, maxPromptTokens in
 		// already exceeds the limits) or degenerate. Never return a trimmed
 		// slice in that case: an unchanged request is always safe, an empty
 		// one never is.
-		return messages, 0, 0
+		return messages, allIndexes, 0, 0
 	}
 
 	kept := make([]models.Message, 0, len(leading)+len(rest)-chosen)
-	kept = append(kept, leading...)
+	keptIdx := make([]int, 0, len(leading)+len(rest)-chosen)
+	for i := 0; i < len(leading); i++ {
+		kept = append(kept, messages[i])
+		keptIdx = append(keptIdx, i)
+	}
+	restOffset := len(leading) + chosen
 	kept = append(kept, rest[chosen:]...)
+	for i := restOffset; i < len(messages); i++ {
+		keptIdx = append(keptIdx, i)
+	}
 
 	removedTokens := 0
 	for _, msg := range messages {
@@ -1516,7 +1662,20 @@ func truncateMessages(messages []models.Message, maxMessages, maxPromptTokens in
 		removedTokens -= estimateMessageTokens(msg)
 	}
 
-	return kept, len(messages) - len(kept), removedTokens
+	return kept, keptIdx, len(messages) - len(kept), removedTokens
+}
+
+func selectRawMessages(rawMessages []any, indexes []int) []any {
+	if len(indexes) == 0 {
+		return nil
+	}
+	selected := make([]any, 0, len(indexes))
+	for _, idx := range indexes {
+		if idx >= 0 && idx < len(rawMessages) {
+			selected = append(selected, rawMessages[idx])
+		}
+	}
+	return selected
 }
 
 // withinLimits reports whether a candidate kept-message set satisfies both

@@ -21,6 +21,8 @@ services:
       # - DEEPSEEK_BASE_URL=https://api.deepseek.com
       # - DEEPSEEK_THINKING=enabled
       # - DEEPSEEK_REASONING_EFFORT=max
+      # DeepSeek accepts: none, minimal, low, medium, high, xhigh, ultra, max.
+      # Per request via model suffix, e.g. "deepseek-flash:max".
       - DEEPSEEK_REASONING_EFFORT=medium
       # - DEEPSEEK_DISPLAY_REASONING=true
       # - DEEPSEEK_COLLAPSIBLE_REASONING=true

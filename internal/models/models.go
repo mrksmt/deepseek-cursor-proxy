@@ -238,11 +238,19 @@ type RecoveryStep struct {
 	Notice                string `json:"notice,omitempty"`
 }
 
-// ReasoningEffortLevels are the effort levels selectable via a model name
-// suffix (e.g. "deepseek-flash:max"). The colon form is used so the base
-// model name stays intact for upstream routing.
+// SupportedReasoningEfforts are the reasoning_effort values the DeepSeek API
+// accepts (checked against the API's 422 error listing the valid variants).
+// They are forwarded verbatim: no value is silently mapped to another one.
+var SupportedReasoningEfforts = []string{
+	"none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
+}
+
+// ReasoningEffortLevels are the effort levels announced in /v1/models as model
+// name suffixes (e.g. "deepseek-flash:max"). Every supported effort is also
+// accepted as a suffix; this list only keeps the model picker short.
 var ReasoningEffortLevels = []string{
 	"low",
+	"medium",
 	"high",
 	"max",
 }

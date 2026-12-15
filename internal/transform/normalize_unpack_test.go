@@ -20,7 +20,7 @@ func TestNormalizeMessagesUnpacksVariadic(t *testing.T) {
 	}
 
 	// Correct call: unpack so each map is its own argument.
-	got, _, _, _ := normalizeMessages(context.Background(), nil, "", false, false, raw...)
+	got, _, _, _ := normalizeMessages(context.Background(), nil, "", false, false, false, raw...)
 	if len(got) != 4 {
 		t.Fatalf("unpacked: len = %d, want 4", len(got))
 	}
@@ -29,7 +29,7 @@ func TestNormalizeMessagesUnpacksVariadic(t *testing.T) {
 	}
 
 	// Incorrect call (the live bug): pass the slice as one argument.
-	collapsed, _, _, _ := normalizeMessages(context.Background(), nil, "", false, false, raw)
+	collapsed, _, _, _ := normalizeMessages(context.Background(), nil, "", false, false, false, raw)
 	if len(collapsed) != 1 {
 		t.Fatalf("collapsed: len = %d, want 1 (documents the bug shape)", len(collapsed))
 	}

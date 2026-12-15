@@ -666,7 +666,11 @@ func portableReasoningKeys(msg map[string]any, cacheNamespace string, priorMsgs 
 }
 
 // ComputeReasoningCacheNamespace computes the cache namespace from config parameters.
-func ComputeReasoningCacheNamespace(baseURL, model, thinking string, reasoningEffort string, authorization string) string {
+//
+// reasoning_effort is deliberately not part of it: reasoning produced at any
+// effort is valid history for DeepSeek, and keying on it made switching
+// ":low"/":max" mid-thread (or changing the default) miss the whole cache.
+func ComputeReasoningCacheNamespace(baseURL, model, thinking string, authorization string) string {
 	authHash := ""
 	if authorization != "" {
 		authHash = sha256Hex(authorization)
@@ -682,7 +686,6 @@ func ComputeReasoningCacheNamespace(baseURL, model, thinking string, reasoningEf
 		"base_url":           baseURL,
 		"model":              modelFamily,
 		"thinking":           thinking,
-		"reasoning_effort":   reasoningEffort,
 		"authorization_hash": authHash,
 	}
 	canonical, _ := json.Marshal(payload)

@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"github.com/mrksmt/deepseek-cursor-proxy/internal/models"
 )
 
 const (
@@ -21,7 +24,7 @@ const (
 	defaultUpstreamBaseURL          = "https://api.deepseek.com"
 	defaultUpstreamModel            = "deepseek-flash"
 	defaultThinking                 = "enabled"
-	defaultReasoningEffort          = "max"
+	defaultReasoningEffort          = "medium"
 	defaultDisplayReasoning         = true
 	defaultCollapsibleReasoning     = true
 	defaultNgrok                    = true
@@ -256,7 +259,7 @@ solving compatibility issues with DeepSeek's thinking-mode tool-call API.`,
 	rootCmd.Flags().String("base-url", defaultUpstreamBaseURL, "DeepSeek base URL")
 	rootCmd.Flags().String("model", defaultUpstreamModel, "Fallback DeepSeek model")
 	rootCmd.Flags().String("thinking", defaultThinking, "Thinking mode: enabled or disabled")
-	rootCmd.Flags().String("reasoning-effort", defaultReasoningEffort, "Reasoning effort: low, high, max")
+	rootCmd.Flags().String("reasoning-effort", defaultReasoningEffort, "Reasoning effort: "+strings.Join(models.SupportedReasoningEfforts, ", "))
 	rootCmd.Flags().Float64("request-timeout", defaultRequestTimeout, "Upstream timeout in seconds: wait for response headers and max silence between stream chunks")
 	rootCmd.Flags().Int64("max-request-body-bytes", defaultMaxRequestBodyBytes, "Maximum accepted request body size")
 	rootCmd.Flags().String("missing-reasoning-strategy", defaultMissingReasoningStrategy, "Strategy: recover or reject")
@@ -557,6 +560,10 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxPromptTokens < 0 {
 		return fmt.Errorf("max_prompt_tokens must be >= 0, got %d", c.MaxPromptTokens)
+	}
+	if !slices.Contains(models.SupportedReasoningEfforts, strings.ToLower(strings.TrimSpace(c.ReasoningEffort))) {
+		return fmt.Errorf("reasoning_effort must be one of %s, got %q",
+			strings.Join(models.SupportedReasoningEfforts, ", "), c.ReasoningEffort)
 	}
 	return nil
 }
