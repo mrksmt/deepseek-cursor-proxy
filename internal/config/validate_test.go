@@ -3,8 +3,8 @@ package config
 import "testing"
 
 func TestValidateReasoningEffort(t *testing.T) {
-	// Every value the DeepSeek API accepts must pass, including "medium",
-	// which an older whitelist rejected although the API supports it.
+	// Every value the DeepSeek API accepts (canonical levels plus compatibility
+	// aliases) must pass validation; aliases are normalized before upstream.
 	for _, effort := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max", "LOW", " Medium "} {
 		cfg := NewDefaultConfig()
 		cfg.ReasoningEffort = effort
@@ -22,8 +22,8 @@ func TestValidateReasoningEffort(t *testing.T) {
 	}
 }
 
-func TestDefaultReasoningEffortIsMedium(t *testing.T) {
-	if got := NewDefaultConfig().ReasoningEffort; got != "medium" {
-		t.Fatalf("default reasoning_effort = %q, want medium", got)
+func TestDefaultReasoningEffortIsLow(t *testing.T) {
+	if got := NewDefaultConfig().ReasoningEffort; got != "low" {
+		t.Fatalf("default reasoning_effort = %q, want low", got)
 	}
 }

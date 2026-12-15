@@ -24,7 +24,7 @@ const (
 	defaultUpstreamBaseURL          = "https://api.deepseek.com"
 	defaultUpstreamModel            = "deepseek-flash"
 	defaultThinking                 = "enabled"
-	defaultReasoningEffort          = "medium"
+	defaultReasoningEffort          = "low"
 	defaultDisplayReasoning         = true
 	defaultCollapsibleReasoning     = true
 	defaultNgrok                    = true

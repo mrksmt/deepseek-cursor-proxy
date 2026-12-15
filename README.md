@@ -117,7 +117,7 @@ docker run -d --name jaeger \
 | `DEEPSEEK_MODEL` | `deepseek-flash` | Модель по умолчанию (V4.1-Flash) |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | Адрес DeepSeek API |
 | `DEEPSEEK_NGROK` | `true` | Включить ngrok-туннель |
-| `DEEPSEEK_REASONING_EFFORT` | `medium` | Уровень reasoning: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `ultra`, `max` (другие значения отклоняются при старте). На запрос — суффиксом модели, например `deepseek-flash:max` |
+| `DEEPSEEK_REASONING_EFFORT` | `low` | Канонические уровни API: `none`, `low`, `high`, `max`; совместимые алиасы: `minimal`→`low`, `medium`/`xhigh`→`high`, `ultra`→`max` (отдельного `medium` уровня нет — `medium` исполняется как `high`). Прокси нормализует значение до фактического effort перед отправкой. `none` отключает thinking. На запрос — суффиксом модели, например `deepseek-flash:max` |
 | `DEEPSEEK_DISPLAY_REASONING` | `true` | Показывать reasoning в ответе |
 | `DEEPSEEK_COLLAPSIBLE_REASONING` | `true` | Сворачивать reasoning в `<details>` |
 | `DEEPSEEK_REQUEST_TIMEOUT` | `300` | Таймаут ожидания заголовков и паузы между чанками стрима (сек), не общий лимит ответа |
@@ -163,7 +163,7 @@ deepseek-flash:mm300:nothink:low        # то же самое, порядок �
 
 | суффикс | смысл |
 |---|---|
-| `low` / `high` / `max` | reasoning effort |
+| `low` / `high` / `max` | reasoning effort (канонические; алиасы `minimal`/`medium`/`xhigh`/`ultra` тоже принимаются и нормализуются) |
 | `nothink` | thinking выключен |
 | `mmN` (`mm120`, `mm200`, `mm0`) | лимит истории для запроса |
 

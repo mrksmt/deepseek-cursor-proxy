@@ -20,6 +20,14 @@ func TestParseModelSuffixes(t *testing.T) {
 		{"deepseek-flash:low:nothink", "deepseek-flash", "low", true, 0},
 		{"deepseek-v4-pro:high:nothink", "deepseek-v4-pro", "high", true, 0},
 
+		// Compatibility aliases are recognized as suffixes and normalized by
+		// NormalizeReasoningEffort before reaching upstream.
+		{"deepseek-flash:minimal", "deepseek-flash", "minimal", false, 0},
+		{"deepseek-flash:medium", "deepseek-flash", "medium", false, 0},
+		{"deepseek-flash:xhigh", "deepseek-flash", "xhigh", false, 0},
+		{"deepseek-flash:ultra", "deepseek-flash", "ultra", false, 0},
+		{"deepseek-flash:none", "deepseek-flash", "none", false, 0},
+
 		// History cap: only the explicit "mm" form.
 		{"deepseek-flash:mm120", "deepseek-flash", "", false, 120},
 		{"deepseek-flash:mm200", "deepseek-flash", "", false, 200},

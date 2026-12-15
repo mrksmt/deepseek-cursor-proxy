@@ -72,7 +72,9 @@ func noteRecovered(ctx context.Context, kind string) {
 	}
 }
 
-// Supported request fields that are forwarded to the upstream.
+// Supported request fields that are forwarded to the upstream (current
+// DeepSeek Chat Completions schema). OpenAI-only fields that DeepSeek does not
+// document (user, seed, n, logit_bias) are dropped instead of being forwarded.
 var supportedRequestFields = map[string]bool{
 	"model":             true,
 	"messages":          true,
@@ -91,10 +93,7 @@ var supportedRequestFields = map[string]bool{
 	"frequency_penalty": true,
 	"logprobs":          true,
 	"top_logprobs":      true,
-	"user":              true,
-	"seed":              true,
-	"n":                 true,
-	"logit_bias":        true,
+	"user_id":           true,
 }
 
 // Allowed message fields per role.
@@ -110,14 +109,19 @@ var allMessageFields = map[string]bool{
 	"tool_calls": true, "reasoning_content": true, "prefix": true,
 }
 
-// Effort aliases map various effort levels to normalized values.
-var effortAliases = func() map[string]string {
-	m := make(map[string]string, len(models.SupportedReasoningEfforts))
-	for _, e := range models.SupportedReasoningEfforts {
-		m[e] = e
-	}
-	return m
-}()
+// effortAliases maps requested reasoning effort values to the canonical
+// values DeepSeek actually executes. Per the official Thinking Mode docs:
+// minimal->low, medium->high, xhigh->high, ultra->max; none disables thinking.
+var effortAliases = map[string]string{
+	"none":    "none",
+	"minimal": "low",
+	"low":     "low",
+	"medium":  "high",
+	"high":    "high",
+	"xhigh":   "high",
+	"max":     "max",
+	"ultra":   "max",
+}
 
 // Recovery notice text constants.
 const (
@@ -154,19 +158,24 @@ func extractEmbeddedReasoning(content string) string {
 			start := strings.Index(lower, "</summary>")
 			if start >= 0 {
 				start += len("</summary>")
-				end := strings.LastIndex(lower, "</details>")
-				if end > start {
-					inner = block[start:end]
+				end := len(block)
+				if close := strings.LastIndex(lower, "</details>"); close > start {
+					end = close
 				}
+				inner = block[start:end]
 			}
 		} else {
 			openEnd := strings.Index(block, ">")
-			closeStart := strings.LastIndex(lower, "</think")
-			if closeStart < 0 {
-				closeStart = strings.LastIndex(lower, "</thinking")
-			}
-			if openEnd >= 0 && closeStart > openEnd {
-				inner = block[openEnd+1 : closeStart]
+			if openEnd >= 0 {
+				end := len(block)
+				closeStart := strings.LastIndex(lower, "</think")
+				if closeStart < 0 {
+					closeStart = strings.LastIndex(lower, "</thinking")
+				}
+				if closeStart > openEnd {
+					end = closeStart
+				}
+				inner = block[openEnd+1 : end]
 			}
 		}
 		if trimmed := strings.TrimSpace(inner); trimmed != "" {
@@ -178,7 +187,11 @@ func extractEmbeddedReasoning(content string) string {
 
 var cursorThinkingBlockRE = regexp.MustCompile(`(?is)(?:<(?:think|thinking)\b[^>]*>[\s\S]*?(?:</(?:think|thinking)>|\z)|<details\b[^>]*>\s*<summary\b[^>]*>\s*Thinking\s*</summary>[\s\S]*?(?:</details>|\z))\s*`)
 
-// NormalizeReasoningEffort normalizes a reasoning effort value.
+// NormalizeReasoningEffort maps a requested effort value to the canonical
+// effort DeepSeek actually executes (minimal->low, medium/xhigh->high,
+// ultra->max). "none" is passed through for callers that need to detect it;
+// unknown values fall back to DefaultReasoningEffort (config validation rejects
+// them at startup).
 func NormalizeReasoningEffort(value string) string {
 	if alias, ok := effortAliases[strings.TrimSpace(strings.ToLower(value))]; ok {
 		return alias
@@ -186,10 +199,10 @@ func NormalizeReasoningEffort(value string) string {
 	return DefaultReasoningEffort
 }
 
-// DefaultReasoningEffort is used when an effort value is not recognized.
-// Config validation rejects unknown values at startup, so this only matters
-// for callers that bypass it.
-const DefaultReasoningEffort = "medium"
+// DefaultReasoningEffort is the effort used when the config setting is empty
+// or unrecognized. The deepseek-cursor-proxy default is deliberately "low" to
+// keep thinking-mode token costs down; DeepSeek's own API default is "high".
+const DefaultReasoningEffort = "low"
 
 // ParseModelSuffixes extracts a reasoning effort, a thinking toggle and a
 // history cap encoded as model name suffixes, e.g. "deepseek-flash:max",
@@ -626,10 +639,15 @@ func PrepareUpstreamRequest(
 		}
 	}
 
-	// Thinking config. A :nothink suffix forces thinking disabled regardless
-	// of the configured default so simple tasks answer without reasoning.
+	// Thinking config and effort. A :nothink suffix forces thinking disabled;
+	// reasoning_effort "none" also disables thinking mode per DeepSeek docs.
+	effort := cfg.ReasoningEffort
+	if modelEffort != "" {
+		effort = modelEffort
+	}
+	effort = NormalizeReasoningEffort(effort)
 	thinking := cfg.Thinking
-	if modelNoThink {
+	if modelNoThink || effort == "none" {
 		thinking = "disabled"
 	}
 	prepared["thinking"] = map[string]any{
@@ -638,21 +656,22 @@ func PrepareUpstreamRequest(
 	thinkingEnabled := thinking == "enabled"
 	thinkingDisabled := thinking == "disabled"
 	recoverMissing := thinkingEnabled && cfg.MissingReasoningStrategy == "recover"
-	effort := cfg.ReasoningEffort
-	if modelEffort != "" {
-		effort = modelEffort
-	}
 	upstreamEffort := ""
-	requestedEffort := modelEffort
+	requestedEffort := strings.TrimSpace(strings.ToLower(effort))
 	if thinkingEnabled {
-		upstreamEffort = NormalizeReasoningEffort(effort)
+		upstreamEffort = effort
 		prepared["reasoning_effort"] = upstreamEffort
+	} else {
+		// A reasoning_effort copied from the client must not contradict
+		// thinking: {type: "disabled"}.
+		delete(prepared, "reasoning_effort")
 	}
 
 	// Apply the deferred tool normalization now that thinking mode is known.
 	tools, droppedTools := NormalizeTools(rawTools)
+	hasTools := len(tools) > 0
 	toolNames := toolNamesOf(tools)
-	if len(tools) > 0 {
+	if hasTools {
 		prepared["tools"] = tools
 	} else {
 		// No usable tools: forwarding an empty list (or a tool_choice) would
@@ -686,7 +705,7 @@ func PrepareUpstreamRequest(
 	// thinking blocks can still be recovered on a cache miss).
 	rawMessages, _ := payload["messages"].([]any)
 	preRepairMessages, _, _, _ := normalizeMessages(
-		ctx, nil, cacheNamespace, false, !thinkingDisabled, false, rawMessages...,
+		ctx, nil, cacheNamespace, false, !thinkingDisabled, false, hasTools, rawMessages...,
 	)
 
 	recordResponseMessages := preRepairMessages
@@ -698,21 +717,6 @@ func PrepareUpstreamRequest(
 	recoveryNotice := ""
 	var recoverySteps []models.RecoveryStep
 
-	// Check for existing recovery boundary.
-	//
-	// This branch used to RE-CUT history to the stored boundary on every turn.
-	// With missingIndexes empty (nothing actually lost) that is a pure no-op in
-	// the best case and, once latest_user compounded it, collapsed the request
-	// to ~4 messages every turn — the agent lost its own prior steps and looped.
-	// The boundary marker stays in history for the model to see; it must not
-	// trigger another cut. Only genuine missing reasoning may shrink history.
-	if recoverMissing {
-		if boundary := activeMessagesFromRecoveryBoundary(preRepairMessages); boundary != nil {
-			continuedRecoveryBoundary = true
-			recoverySteps = append(recoverySteps, boundary.step)
-		}
-	}
-
 	// Proactive truncation. Cursor's own context window (200k-300k) fills up
 	// from accumulated history long before DeepSeek's does, and when it fills
 	// Cursor silently self-summarizes and the agent forgets context. Trim the
@@ -722,7 +726,7 @@ func PrepareUpstreamRequest(
 	// boundaries and never inside the latest round, so complete
 	// assistant(tool_calls)/tool chains are kept intact.
 	debugTruncBefore := len(preRepairMessages)
-	_, keptIndexes, truncated, truncatedTokens := truncateMessagesWithIndices(
+	keptPreRepair, keptIndexes, truncated, truncatedTokens := truncateMessagesWithIndices(
 		preRepairMessages, effectiveMaxMessages, cfg.MaxPromptTokens,
 	)
 	debugTruncAfter := len(keptIndexes)
@@ -743,6 +747,17 @@ func PrepareUpstreamRequest(
 		}
 	}
 
+	// Check for an existing recovery boundary in the history that will actually
+	// be sent upstream (after truncation). The boundary marker stays in history
+	// for the model to see; it must not trigger another cut. Only genuine
+	// missing reasoning may shrink history.
+	if recoverMissing {
+		if boundary := activeMessagesFromRecoveryBoundary(keptPreRepair); boundary != nil {
+			continuedRecoveryBoundary = true
+			recoverySteps = append(recoverySteps, boundary.step)
+		}
+	}
+
 	// Main normalization with reasoning repair (cache lookup, inline
 	// extraction, placeholder fallback in recover mode) on the trimmed history.
 	// Use the original raw messages for the kept indexes: preRepairMessages has
@@ -756,6 +771,7 @@ func PrepareUpstreamRequest(
 		thinkingEnabled,
 		!thinkingDisabled,
 		recoverMissing,
+		hasTools,
 		currentRaw...,
 	)
 
@@ -1120,6 +1136,7 @@ func normalizeMessage(
 	repairReasoning bool,
 	keepReasoning bool,
 	recoverMissing bool,
+	hasTools bool,
 	priorMessages []models.Message,
 ) (
 	normalized models.Message,
@@ -1208,7 +1225,10 @@ func normalizeMessage(
 		if !keepReasoning {
 			normalized.ReasoningContent = ""
 		} else if normalized.ReasoningContent == "" {
-			needsReasoning := assistantNeedsReasoningForToolContext(normalized, priorMessages)
+			// DeepSeek requires reasoning_content on every assistant message in
+			// history when the request carries tools, even on turns without a
+			// tool call. Without tools it is only needed around tool context.
+			needsReasoning := hasTools || assistantNeedsReasoningForToolContext(normalized, priorMessages)
 			if needsReasoning {
 				// 1. Cache lookup by message content/scope.
 				if repairReasoning && rs != nil {
@@ -1331,6 +1351,7 @@ func normalizeMessages(
 	repairReasoning bool,
 	keepReasoning bool,
 	recoverMissing bool,
+	hasTools bool,
 	rawMessages ...any,
 ) (
 	messages []models.Message,
@@ -1359,6 +1380,7 @@ func normalizeMessages(
 			repairReasoning,
 			keepReasoning,
 			recoverMissing,
+			hasTools,
 			prior,
 		)
 		messages = append(messages, normalized)

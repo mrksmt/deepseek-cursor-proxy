@@ -239,18 +239,18 @@ type RecoveryStep struct {
 }
 
 // SupportedReasoningEfforts are the reasoning_effort values the DeepSeek API
-// accepts (checked against the API's 422 error listing the valid variants).
-// They are forwarded verbatim: no value is silently mapped to another one.
+// accepts. Canonical values are none, low, high, max; minimal/medium/xhigh/ultra
+// are compatibility aliases. Transform normalizes aliases to what the API
+// actually executes (minimal->low, medium/xhigh->high, ultra->max).
 var SupportedReasoningEfforts = []string{
 	"none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
 }
 
-// ReasoningEffortLevels are the effort levels announced in /v1/models as model
-// name suffixes (e.g. "deepseek-flash:max"). Every supported effort is also
-// accepted as a suffix; this list only keeps the model picker short.
+// ReasoningEffortLevels are the canonical effort levels announced in /v1/models
+// as model name suffixes (e.g. "deepseek-flash:max"). Compatibility aliases are
+// still accepted as suffixes but are not advertised as separate levels.
 var ReasoningEffortLevels = []string{
 	"low",
-	"medium",
 	"high",
 	"max",
 }

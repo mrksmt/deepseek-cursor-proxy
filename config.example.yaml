@@ -6,8 +6,9 @@
 base_url: https://api.deepseek.com
 model: deepseek-flash
 thinking: enabled
-# One of: none, minimal, low, medium, high, xhigh, ultra, max.
-reasoning_effort: medium
+# API levels: none, low, high, max. Compatibility aliases: minimal->low,
+# medium/xhigh->high, ultra->max (there is no separate "medium" level).
+reasoning_effort: low
 display_reasoning: true
 collapsible_reasoning: true
 

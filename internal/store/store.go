@@ -676,11 +676,16 @@ func ComputeReasoningCacheNamespace(baseURL, model, thinking string, authorizati
 		authHash = sha256Hex(authorization)
 	}
 	modelFamily := model
-	// Fold every DeepSeek V4-era name (V4, V4.1) into a single family so the
-	// reasoning cache namespace survives renames like v4-pro -> deepseek-flash.
-	if strings.HasPrefix(model, "deepseek-v4") || model == "deepseek-flash" ||
-		strings.HasPrefix(model, "deepseek-flash-") {
-		modelFamily = "deepseek-v4"
+	// Legacy Flash names are aliases of the current canonical deepseek-flash
+	// model (Models & Pricing: deepseek-v4-flash is still accepted and served by
+	// DeepSeek-V4.1-Flash). deepseek-v4-pro is a separate model and must keep
+	// its own namespace so reasoning is not mixed between the two.
+	switch {
+	case model == "deepseek-flash" || strings.HasPrefix(model, "deepseek-flash-") ||
+		strings.HasPrefix(model, "deepseek-v4-flash"):
+		modelFamily = "deepseek-flash"
+	case strings.HasPrefix(model, "deepseek-v4-pro"):
+		modelFamily = "deepseek-v4-pro"
 	}
 	payload := map[string]any{
 		"base_url":           baseURL,

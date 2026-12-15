@@ -278,11 +278,17 @@ func (s *ProxyServer) handleChatCompletions(c *echo.Context) (err error) {
 		attribute.String("thinking", prepared.UpstreamThinking),
 	)
 	if result.usage != nil {
-		span.AddEvent("tokens.usage", otel_trace.WithAttributes(
+		usageAttrs := []attribute.KeyValue{
 			attribute.Int("prompt", result.usage.PromptTokens),
 			attribute.Int("completion", result.usage.CompletionTokens),
 			attribute.Int("total", result.usage.TotalTokens),
-		))
+			attribute.Int("prompt_cache_hit", result.usage.PromptCacheHitTokens),
+			attribute.Int("prompt_cache_miss", result.usage.PromptCacheMissTokens),
+		}
+		if result.usage.CompletionTokensDetails != nil {
+			usageAttrs = append(usageAttrs, attribute.Int("reasoning", result.usage.CompletionTokensDetails.ReasoningTokens))
+		}
+		span.AddEvent("tokens.usage", otel_trace.WithAttributes(usageAttrs...))
 	}
 
 	return nil
