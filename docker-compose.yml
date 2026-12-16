@@ -42,7 +42,9 @@ services:
       # self-summarization. Soft cap: cuts land on round boundaries.
       # Per-request override via a named model suffix, e.g. "deepseek-flash:mm120".
       # Suffix order does not matter: "deepseek-flash:nothink:mm200:low" also works.
-      - DEEPSEEK_MAX_MESSAGES=200
+      # 0 = no history trimming: Cursor must see the real context size to compact
+      # its chat, and a sliding window also breaks DeepSeek prefix caching.
+      - DEEPSEEK_MAX_MESSAGES=0
       # - DEEPSEEK_MAX_PROMPT_TOKENS=0
       - DEEPSEEK_NGROK=${DEEPSEEK_NGROK:-true}
       - NGROK_AUTHTOKEN=${NGROK_AUTHTOKEN}

@@ -1073,6 +1073,18 @@ func SetTimeNow(fn func() int64) {
 	timeNowUnix = fn
 }
 
+// CheckClientModel refuses model names that are not DeepSeek models. Cursor can
+// route any model through its base URL override; substituting the default
+// DeepSeek model for them would bill DeepSeek for requests the user never meant
+// to send there. An empty name still selects the configured default.
+func CheckClientModel(clientModel string) error {
+	model, _, _, _, _ := parseModelSuffixes(clientModel)
+	if model == "" || strings.HasPrefix(model, "deepseek-") {
+		return nil
+	}
+	return fmt.Errorf("model %q is not served by this proxy: only deepseek-* models are accepted", clientModel)
+}
+
 func upstreamModelFor(model string, cfg *config.Config) string {
 	if strings.HasPrefix(model, "deepseek-") {
 		return model

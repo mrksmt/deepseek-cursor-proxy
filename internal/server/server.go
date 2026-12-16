@@ -231,6 +231,12 @@ func (s *ProxyServer) handleChatCompletions(c *echo.Context) (err error) {
 		return writeError(c, err)
 	}
 
+	clientModel, _ := payload["model"].(string)
+	if err := transform.CheckClientModel(clientModel); err != nil {
+		log.Printf("rejected request status=400 reason=%v", err)
+		return writeError(c, &httpError{Code: http.StatusBadRequest, Message: err.Error()})
+	}
+
 	prepared, err := s.prepareUpstream(ctx, payload, token)
 	if err != nil {
 		return writeError(c, err)
